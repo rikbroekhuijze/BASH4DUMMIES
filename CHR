@@ -1,190 +1,290 @@
 #!/bin/bash
 
-VERSION="0.20.17"
+# TEMPLATE-REGEL (besluit bij LEN): pin de locale bovenaan de tool.
+# C.UTF-8 zodat ${#string} en substring-expansies ALTIJD tekens tellen
+# en snijden, in elke omgeving — consistent met de hele familie.
+export LC_ALL=C.UTF-8
+
+# v1.0.0-migratie van fossiel 0.20.17. Kern ongewijzigd: de hex-prikkabel
+#   printf -v char "\\x$(printf "%x" "$num")"
+# per waarde, range 0-255, validatie 123 buiten de range.
+#   - HULPFOUT 31 gerepareerd: de fossiel-help beloofde stdin-reading
+#     ("If no arguments are given, reads numbers from stdin") maar de
+#     functie gebruikte alleen \${args[@]}. Nu écht geïmplementeerd,
+#     ALS familie-conventie: args ÓF stdin (-i), exclusief — combineren
+#     (wat de help beloofde) is bewust NIET overgenomen: de bron moet
+#     eenduidig zijn.
+#   - ZELFCATCH vóór de eerste run: read -r -a <<< leest maar ÉÉN
+#     regel (read stopt bij de newline), dus multi-line stdin zou
+#     stilletjes afgehakt worden. Vervangen door woordsplitsing
+#     (for word in \$source): IFS (spatie/tab/NL) scheidt de nummers.
+#   - waarde 0: valide volgens de range, maar een NUL kan niet in een
+#     bash-variabele — dat "teken" print niets (zie help-Note).
+
+VERSION="1.0.0"
 MYBASENAME=$(basename "$0")
 
-char1=$'\x01'
-char2=$'\x02'
-char3=$'\x03'
-stopper="${char1}${char2}${char3}${char2}${char1}"
+OK() {
+    [ "$1" = "0" ] && return 0
+    return 1
+}
 
-show_usage() {
+FILEEXISTS()     { [[ -e "$1" ]]; }
+
+ISNULL() {
+    # Check of variabele niet bestaat OF leeg is
+    [ -z "${1}" ]
+}
+
+HELP() {
+    # NB: de heredoc is unquoted (variabelen $MYBASENAME moeten wel
+    # expanden), dus alle DOLLAR-tekens die LETTERLIJK in de help
+    # moeten staan zijn ge-escaped met backslash.
     cat << EOF
 
-Usage: $MYBASENAME <number> [<number> ...]
+Usage:
+  $MYBASENAME <number> [<number> ...]
+  echo "<numbers>" | $MYBASENAME -i
+  $MYBASENAME -f <file>
 
-Returns the ASCII character(s) for given value(s).
-If no arguments are given, reads numbers from stdin (space-separated).
-If both stdin and arguments are given, all numbers are combined.
+Returns the character for each given value (0-255).
+Numbers may be spread over multiple arguments; within an argument
+they are separated by whitespace. With -i, whitespace-separated
+numbers are read from stdin (across lines too).
 
-Examples:
-  $MYBASENAME 97                            # -> a
-  $MYBASENAME 10                            # -> (newline)
-  $MYBASENAME 65 66 67                      # -> ABC
-  echo "98 108 97" | $MYBASENAME            # -> bla
-  echo "98 108 97" | $MYBASENAME 98 108 97  # -> blabla
-  echo bla | ASC | $MYBASENAME 98 108 97    # -> blabla
+Parameters:
+  number      - One or more values in the range 0-255. Anything
+                outside the range, or not an integer, is a usage
+                error (exit 123).
+                THE SOURCE RULE (family convention): the numbers come
+                from the arguments OR from stdin (-i), never both.
+                An older help promised combining both — that was a
+                promise, never code. Kept simple: one source.
+
+Output and exit codes:
+  Characters     : all values decoded, in order, exit 0
+  Empty input    : no output, exit 0 (empty rule: silent)
+  Bad value      : error on stderr, exit 123 (no partial output)
+  Usage error    : error on stderr, exit 123
 
 Options:
-  -h, --help           Show this help message
-  -v, --version        Show version information
-  
-  in case you want --help, --version or -- itself as an argument:
-  --                   End of options 
-          
-;°)
-  
+  -h, --help         Show this help message
+  -v, --version      Show version information
+  --verbose          Show some verbose information (to stderr)
+  -i, --stdin        Read the numbers from stdin.
+  -f, --file <file>  Read the numbers from <file>.
+  --                 End of options: everything AFTER it is taken
+                     literally (no option processing).
+
+Examples (verified against the engine):
+  $MYBASENAME 97                     # -> a
+  $MYBASENAME 65 66 67               # -> ABC
+  $MYBASENAME "98 108 97"            # -> bla (whitespace-splitting
+                                      #    within one argument)
+  echo "98 108 97" | $MYBASENAME -i  # -> bla (stdin, one source)
+  $MYBASENAME 10                     # -> (an empty-looking newline —
+                                      #    real data on the terminal!)
+  printf '97\\n98\\n' | $MYBASENAME -i
+                                     # -> ab (newline as SEPARATOR in
+                                      #    stdin, not as value 10)
+
+THE ROUNDTRIP (with ASC):
+  printf 'abcdefg' | ASC -i | $MYBASENAME -i
+                                      # -> abcdefg
+  printf 'Hi\\n' | ASC -i | $MYBASENAME -i | wc -c
+                                      # -> 3 (the trailing newline of
+                                      #    the pipe is value 10 — data!)
+
+Relationship to the family:
+  CHR is the other half of the character/codepoint bridge: ASC turns
+  text into numbers, CHR turns numbers back into text. The roundtrip
+  is byte-exact for values 0-255 (ASCII and Latin-1). For codepoints
+  above 255 (e.g. the euro sign from a UTF-8 ASC) CHR rejects the
+  value with 123 — the roundtrip guarantee covers 0-255.
+
+Notes:
+  - Values are DECODED AS BYTES (0-255): value 233 gives the byte
+    0xE9. In the pinned C.UTF-8 locale a terminal shows that as the
+    Latin-1 character é, not as UTF-8. Byte-level truth: what you
+    put in with ASC on pure ASCII comes out identical.
+  - Value 0 is accepted by the range check but a NUL byte cannot be
+    stored in a bash variable: that position contributes NOTHING to
+    the output. Don't send 0 through a roundtrip.
+  - Validation is all-or-nothing: one bad value aborts the WHOLE
+    conversion (exit 123, no partial output).
+  - In stdin/file mode, whitespace (spaces, tabs, newlines) only
+    SEPARATES numbers — it is never decoded. If you need a newline
+    IN the output, pass its value (10) in the numbers themselves,
+    like the ASC roundtrip does.
+  - NEWLINE POLICY (template-wide): a trailing newline is printed
+    only when stdout is a terminal (like grep/ls). Pipes, command
+    substitutions and files always receive raw data — a decoded
+    value 10 inside the output IS data and is never touched.
+  - EMPTY RULE (template-wide): an empty-but-legal result prints
+    NOTHING — not even the bare newline on a terminal.
+  - -f reads the file and writes to stdout; the file is not modified.
+  - The file must exist and be readable.
+
 EOF
 }
 
-# check only voor verbose & debug first.
-verbose=""
-debug=""
-for arg in "$@"; do
-    [ "$arg" = "--" ] && break
-    [ "$arg" = "--verbose" ] && verbose=1
-    [ "$arg" = "--debug" ] && set -x
-done
-
-if [ -n "$verbose" ] ; then
-  echo
-  echo "$MYBASENAME"
-  echo
-  echo "All arguments one by one:"
-  abc=1
-  for arg in "$@"; do
-    echo "$abc : $arg"
-    ((abc ++))
-  done
-fi  
-
 CHR() {
-    
+
+    # Decodeer waarden (0-255) naar tekens; hex-prikkabel per waarde.
+    #
+    # NB 1: de KERN is printf -v char "\\x$(printf "%x" "$num")" —
+    # een byte-level constructie, exact voor 0-255.
+    # NB 2: waarde 0 (NUL) kan niet in een bash-variabele: die
+    # positie levert niets op (stil).
+    # NB 3: output via printf ZONDER newline; de main regelt de
+    # decoratie. Een gedecodeerde 10 (newline) is DATA in de output
+    # en blijft gewoon staan.
+    # NB 4: return 0 expliciet (LEFT NB 2).
+    # NB 5: validatie is alles-of-niets: één slechte waarde -> 123,
+    # geen partieel resultaat.
+
     local num
-    local amount_arguments
-    local amount_words
-    local abc
-    local line
-    local word
-    
-    amount_arguments="${#args[@]}"
-    
-    for (( abc=0; abc<"$amount_arguments";abc++ )); do
-      for num in ${args["$abc"]} ; do
-        if [[ ! "$num" =~ ^[0-9]+$ ]] || [ "$num" -lt 0 ] || [ "$num" -gt 255 ]; then
-            echo "$MYBASENAME: '$num' is not a valid ASCII value (0-255)" >&2
-            exit 123
-        fi
-        # Converteer nummer naar karakter
-        printf -v char "\\x$(printf "%x" "$num")"
-        result+="$char"
-      done
+    local result=""
+    local char
+
+    for num in "$@"; do
+        # Split één argument op whitespace (fossiel-gedrag: "98 108 97")
+        local word
+        for word in $num; do
+            if [[ ! "$word" =~ ^[0-9]+$ ]] || [ "$word" -gt 255 ]; then
+                echo "$MYBASENAME: '$word' is not a valid value (0-255)" >&2
+                return 123
+            fi
+            # Hex-prikkabel (NB 1)
+            printf -v char "\\x$(printf "%x" "$word")"
+            result+="$char"
+        done
     done
-    
-    if [ -n "$result" ] ; then
-      echo "$result"
+
+    if ! ISNULL "$result" ; then
+        printf "%s" "$result"
+        resulthasdata=1               # EMPTY RULE-sein
+    else
+        [ -n "$verbose" ] && echo "resultaat leeg: stil (empty rule)." >&2
     fi
-    
+
+    return 0
+
 }
 
-# MAIN 
-args=()
-
-#
-stdin_content=""
-# Check voor pipe input
-if IFS='' read -t 0.01 -r -n 1 eerste_karakter; then
-    # Er is daadwerkelijk data. Lees de rest, voeg de marker toe en knip 'm er weer af. (grab the newline)
-    rest=$(cat; echo "$stopper")
-    stdin_content="${eerste_karakter}${rest}"
-    # Verwijder marker + eventuele newline
-    stdin_content="${stdin_content%$stopper}"
-    stdin_content="${stdin_content%$'\n'}"
-    # we willen "" toch NIET vangen.
-    if [ -n "$stdin_content" ]; then
-      args+=("$stdin_content")
-    fi
- else
-   # pipe or file
-   # bacon (en anderen) openen een pipe intern. beiden (-p en -f ) reageren daarop. (f°ck bacon)
-   if [ -p /dev/stdin ] || [ -f /dev/stdin ] ; then
-     stdin_content=$(cat; echo "$stopper")
-     stdin_content="${stdin_content%$stopper}"
-     stdin_content="${stdin_content%$'\n'}"
-     # we willen "" toch NIET vangen.
-     if [ -n "$stdin_content" ]; then
-       args+=("$stdin_content")
-     fi
-   fi
+# --- Stap 1: laat getopt de argumenten normaliseren ---
+PARSED=$(getopt -o hvif: -l help,version,stdin,verbose,file: -n "$MYBASENAME" -- "$@")
+retval="$?"
+if ! OK "$retval" ; then
+    # getopt heeft de foutmelding al op stderr gezet
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
 fi
 
-[ -n "$verbose" ] && echo
-endofoptions=""
-for arg in "$@"; do
-   
-    [ -n "$verbose" ] && echo "arg : $arg"
-    
-    case "$arg" in
-        
+# --- Stap 2: zet de genormaliseerde argumenten terug in $1, $2, ... ---
+eval set -- "$PARSED"
+
+# --- Stap 3: verwerk opties ---
+while true; do
+    case "$1" in
         -h|--help)
-            
-            if [ -z "$endofoptions" ]; then
-              show_usage
-              exit 0
-            fi
-            args+=("$arg")
+            HELP
+            exit 0
             ;;
-        
         -v|--version)
-            if [ -z "$endofoptions" ]; then
-              echo "$VERSION"
-              exit 0
-            fi
-            args+=("$arg")
+            echo "$MYBASENAME $VERSION"
+            exit 0
             ;;
-        
-        --verbose|--debug)
-        
-           if [ -n "$endofoptions" ]; then 
-             args+=("$arg") 
-           fi
-           
-           ;;
-        
-        --dryrun)
-            if [ -z "$endofoptions" ]; then
-              dryrun=1
-            else   
-              args+=("$arg")
-            fi
+        --verbose)
+          verbose="1"
+          shift
             ;;
-            
+
+        -i|--stdin)
+            stdin="1"
+            shift
+            ;;
+
+        -f|--file)
+            filename="$2"
+            ! FILEEXISTS "$filename"  && {
+                echo "$MYBASENAME: $filename does not exist." >&2
+                exit 123
+              }
+           [ ! -r "$filename" ] && {
+                echo "$MYBASENAME: cannot read file: $filename" >&2
+                exit 123
+              }
+            shift 2
+            ;;
+
         --)
-            if [ -z "$endofoptions" ]; then
-              shift
-              endofoptions="1" 
-              endofoptionstoggle="1"
-            else
-              args+=("$arg")
-            fi
+            shift
+            break
             ;;
-                
-    #    -*)
-    #        # what about a megative number ?
-    #        if [ -z "$endofoptions" ]; then
-    #          args+=("$arg")
-    #        else
-    #          echo "$MYBASENAME: Unknown option $arg" >&2
-    #          exit 123
-    #        fi
-    #        ;;
-          
-        *) 
-            args+=("$arg")
+        *)
+            echo "$MYBASENAME: internal error while parsing arguments" >&2
+            exit 123
             ;;
     esac
-    
 done
 
-CHR "${args[@]}"
-exit $?
+if ! ISNULL "$stdin" && ! ISNULL "$filename" ; then
+    echo "$MYBASENAME: cannot use both -i/--stdin and -f/--file" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+fi
+
+# HULPFOUT 31-oplossing: de cijferbron. Args of stdin/file, exclusief
+# (familie-conventie). Bij stdin/file: WOORDSPLITTING — IFS (spatie,
+# tab, newline) scheidt de nummers (read -r -a zou na de EERSTE regel
+# stoppen, zie de zelfcatch-comment bovenaan).
+numbers=()
+if [ $# -gt 0 ]; then
+    numbers=("$@")
+else
+    source=""
+    havesource=""
+    if ! ISNULL "$stdin" ; then
+        stopper=$'\x01__END__\x01'
+        source=$(cat; printf '%s' "$stopper")
+        source=${source%"$stopper"}
+        havesource=1
+    else
+        if ! ISNULL "$filename" ; then
+            stopper=$'\x01__END__\x01'
+            source=$(cat -- "$filename"; printf '%s' "$stopper")
+            source=${source%"$stopper"}
+            havesource=1
+        fi
+    fi
+    if ! ISNULL "$havesource" ; then
+        # local word=""
+        for word in $source ; do
+            numbers+=("$word")
+        done
+    fi
+fi
+
+[ -n "$verbose" ] && echo "aantal waarden : ${#numbers[@]}" >&2
+
+# EMPTY RULE-sein leeghalen vóór de aanroep
+resulthasdata=""
+
+if [ ${#numbers[@]} -gt 0 ]; then
+    CHR "${numbers[@]}"
+else
+    # lege bron: lege lijst -> empty rule, nette exit 0
+    CHR
+fi
+# NB: $? (exit-status van de functie), NIET $! (PID van het laatste
+# achtergrondproces). Zie de LEFT NB over "numeric argument required".
+retval="$?"
+
+# retval 123 enz. = echte fout: niets extra's, direct doorgooien.
+! OK "$retval" && exit "$retval"
+
+# NEWLINE POLICY + EMPTY RULE (template-breed): newline alléén wanneer
+# stdout een terminal is EN er daadwerkelijk data geprint is.
+[ -t 1 ] && [ -n "$resulthasdata" ] && echo
+exit 0

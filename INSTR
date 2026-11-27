@@ -1,89 +1,146 @@
 #!/bin/bash
 
-VERSION="0.20.21"
+# TEMPLATE-REGEL (besluit bij LEN): pin de locale bovenaan de tool.
+# C.UTF-8 zodat ${#string} en substring-expansies ALTIJD tekens tellen
+# en snijden, in elke omgeving — consistent met de hele familie.
+export LC_ALL=C.UTF-8
+
+VERSION="1.1.0"
 MYBASENAME=$(basename "$0")
 
-char1=$'\x01'
-char2=$'\x02'
-char3=$'\x03'
-stopper="${char1}${char2}${char3}${char2}${char1}"
+OK() {
+    [ "$1" = "0" ] && return 0
+    return 1
+}
 
-show_usage() {
+FILEEXISTS()     { [[ -e "$1" ]]; }
+
+ISNULL() {
+    # Check of variabele niet bestaat OF leeg is
+    [ -z "${1}" ]
+}
+
+HELP() {
     cat << EOF
-Usage: $MYBASENAME <haystack> <needle> [<start>]
+
+Usage:
+  $MYBASENAME <haystack> <needle> [<start>]
+  echo <haystack> | $MYBASENAME -i <needle> [<start>]
+  $MYBASENAME -f <file> <needle> [<start>]
 
 Finds the position of a substring in a string.
-Returns the position (1-based) of the first occurrence, or 0 if not found.
+Returns the position (1-based) of the first occurrence at or after
+the start position. Prints 0 and exits with status 1 if not found.
 
 Parameters:
-  haystack    - The string to search in (can be passed via pipe)
-  needle      - The substring to look for
+  haystack    - The string to search in. Can be given as the first argument,
+                via a pipe with option -i/--stdin, or from a file with
+                option -f/--file.
+  needle      - The substring to look for. Matched literally. Must be
+                non-empty. May consist of multiple characters.
   start       - Optional: start searching from this position (1-based).
-                 Negative values count from the end (-1 = last character).
+                Default is 1. A value of 0 is treated as 1.
+                Negative values count from the end: -N starts the search
+                at position <length> - N + 1. So -1 starts at the LAST
+                character (which mostly finds nothing!), -5 starts at the
+                5th character from the end.
 
-Examples:
-  $MYBASENAME "Hello world" "world"              # -> 7
-  $MYBASENAME "Hello world" "lo"                 # -> 4
-  $MYBASENAME "Hello world" "xyz"                # -> 0
-  $MYBASENAME "Hello world" "o" 5                # -> 5 (start at position 5)
-  $MYBASENAME "Hello world" "o" 6                # -> 8 (start at position 6)
-  $MYBASENAME "Hello world" "o" -1               # -> 8 (start from last char)
-  $MYBASENAME "Hello world" "o" -3               # -> 5 (start from 3rd from end)
-  $MYBASENAME "ababa" "aba" -1                   # -> 3 (last occurrence)
-  echo "Hello world" | $MYBASENAME "world"       # -> 7
+Output and exit codes:
+  Found      : position on stdout, exit 0
+  Not found  : prints 0, exit 1
+  Usage error: nothing on stdout, exit 123
 
 Options:
-  -h, --help           Show this help message
-  -v, --version        Show version information
-  --                   End of options 
-          
-;°)
-  
+  -h, --help         Show this help message
+  -v, --version      Show version information
+  --verbose          Show some verbose information (to stderr)
+  -i, --stdin        Take <haystack> from stdin.
+  -f, --file <file>  Take <haystack> from <file>.
+  --                 End of options: everything AFTER it is taken
+                     literally (no option processing).
+
+Argument conventions:
+  Without -i/-f :  <haystack> <needle> [<start>]
+  With    -i    :  <needle> [<start>]   (haystack comes from stdin)
+  With    -f    :  <needle> [<start>]   (haystack comes from file)
+
+  -i and -f are mutually exclusive.
+
+IMPORTANT — arguments starting with a minus sign:
+  getopt treats every argument that starts with "-" as an option, so a
+  negative <start> (or a needle starting with "-") must be protected by
+  putting -- BEFORE it. Everything after -- is taken literally, but
+  everything before it is still processed as options:
+
+  $MYBASENAME "Hello world" "o" -- -5      # -> 8    (correct: -- before -5)
+  $MYBASENAME "a-b-c" -- "-b"              # -> 2    (correct: -- before "-b")
+  $MYBASENAME "a-b-c" "-b" --              # ERROR: "-b" is parsed as an option!
+
+  Rule of thumb: place -- directly in front of the FIRST argument that
+  starts with a minus sign.
+
+Examples:
+  $MYBASENAME "Hello world" "world"        # -> 7
+  $MYBASENAME "Hello world" "lo"           # -> 4
+  $MYBASENAME "Hello world" "xyz"          # -> 0  (exit 1)
+  $MYBASENAME "Hello world" "o" 5          # -> 5  (search from position 5)
+  $MYBASENAME "Hello world" "o" 6          # -> 8  (search from position 6)
+  $MYBASENAME "ababa" "aba" 2              # -> 3  (search from position 2)
+
+  # Negative start counts from the end (start = length + N + 1),
+  # protected by --:
+  $MYBASENAME "Hello world" "o" -- -5      # -> 8  (start = 11-5+1 = 7, "orld")
+  $MYBASENAME "Hello world" "o" -- -1      # -> 0  (start = 11, only "d" left)
+  $MYBASENAME "ababa" "aba" -- -1          # -> 0  (start = 5, only "a" left)
+
+  echo "Hello world" | $MYBASENAME -i "world"    # -> 7
+
+Notes:
+  - The needle is matched literally: no regex, no glob.
+  - This tool returns the FIRST occurrence at or after <start>. It does
+    NOT count occurrences from the end. To find the last occurrence,
+    loop: increase <start> past each found position until 0/exit 1.
+  - A negative start of -1 searches from the last character only; use
+    -N with larger N to actually find something near the end.
+  - Multi-character needles are supported.
+  - NEWLINE POLICY (template-wide, since v1.1.0): a trailing newline is
+    printed only when stdout is a terminal (like grep/ls). Pipes,
+    command substitutions and files always receive raw data —
+    found AND not-found follow the same rule ("0" goes out bare in
+    pipes; on your terminal you get the friendly newline in both cases).
+  - -f reads the file and writes to stdout; the file is not modified.
+  - The file must exist and be readable.
+
 EOF
 }
 
-# check only voor verbose & debug first.
-verbose=""
-debug=""
-for arg in "$@"; do
-    [ "$arg" = "--" ] && break
-    [ "$arg" = "--verbose" ] && verbose=1
-    [ "$arg" = "--debug" ] && set -x
-done
-
-if [ -n "$verbose" ] ; then
-  echo
-  echo "$MYBASENAME"
-  echo
-  echo "All arguments one by one:"
-  abc=1
-  for arg in "$@"; do
-    echo "$abc : $arg"
-    ((abc ++))
-  done
-fi  
-
 INSTR() {
-    
+
+    # retourneert de absolute positie (1-based) van de eerste occurrence
+    # van <needle> op of na <start>. Niet gevonden: print 0, return 1.
+    # INSTR "abcdef" "c" 3 → 3 (positie van c).
+    #
+    # NB: output via printf ZONDER newline; de newline-decoratie is de
+    # verantwoordelijkheid van de main.
+
     local haystack="$1"
     local needle="$2"
     local start="${3:-1}"
     local pos=0
     local len=${#haystack}
-    
+
     # Validatie
     if [ -z "$haystack" ] || [ -z "$needle" ]; then
-        echo 0
+        printf "0"
         return 1
     fi
-    
-    [ -n  "$verbose" ] && echo    
-    [ -n  "$verbose" ] && echo "start : $start"
-    
+
+    [ -n "$verbose" ] && echo >&2
+    [ -n "$verbose" ] && echo "start : $start" >&2
+
     # Bepaal startpositie (1-based)
     local start_pos
     if [[ "$start" =~ ^-?[0-9]+$ ]]; then
-    # if NOT ISINT "$start"; then  # no ISINT doesnot grab negative ints
         if [ "$start" -gt 0 ]; then
             start_pos=$start
         elif [ "$start" -lt 0 ]; then
@@ -95,159 +152,192 @@ INSTR() {
         echo "$MYBASENAME: start must be an integer" >&2
         return 1
     fi
-    
+
     start="$start_pos"
-    
-   [ -n "$verbose" ] && echo "start : $start"
-    
+
+    [ -n "$verbose" ] && echo "start : $start" >&2
+
     if [[ ! "$start" =~ ^[0-9]+$ ]] || [ "$start" -lt 1 ]; then
         echo "$MYBASENAME: start position must be a positive integer" >&2
         return 1
     fi
-    
+
     # Converteer naar 0-based voor bash substring
     local start_0=$((start - 1))
-    
+
     # Als start buiten bereik is
     if [ "$start_0" -ge "${#haystack}" ]; then
-        echo 0
+        printf "0"
         return 1
     fi
-    
+
     # Zoek vanaf startpositie
     local search_section="${haystack:$start_0}"
     local prefix="${search_section%%"$needle"*}"
-    
+
     if [ "$prefix" != "$search_section" ]; then
         # Gevonden: bereken positie
         pos=$((start_0 + ${#prefix} + 1))
-        echo "$pos"
+        printf "%s" "$pos"
         return 0
     else
-        echo 0
+        printf "0"
         return 1
     fi
 }
 
-# MAIN 
-args=()
-
-#
-stdin_content=""
-# Check voor pipe input
-if IFS='' read -t 0.01 -r -n 1 eerste_karakter; then
-    # Er is daadwerkelijk data. Lees de rest, voeg de marker toe en knip 'm er weer af. (grab the newline)
-    rest=$(cat; echo "$stopper")
-    stdin_content="${eerste_karakter}${rest}"
-    # Verwijder marker + eventuele newline
-    stdin_content="${stdin_content%$stopper}"
-    stdin_content="${stdin_content%$'\n'}"
-    # we willen "" toch NIET vangen.
-    if [ -n "$stdin_content" ]; then
-      args+=("$stdin_content")
-    fi
- else
-   # pipe or file
-   # bacon (en anderen) openen een pipe intern. beiden (-p en -f ) reageren daarop. (f°ck bacon)
-   if [ -p /dev/stdin ] || [ -f /dev/stdin ] ; then
-     stdin_content=$(cat; echo "$stopper")
-     stdin_content="${stdin_content%$stopper}"
-     stdin_content="${stdin_content%$'\n'}"
-     # we willen "" toch NIET vangen.
-     if [ -n "$stdin_content" ]; then
-       args+=("$stdin_content")
-     fi
-   fi
+# --- Stap 1: laat getopt de argumenten normaliseren ---
+PARSED=$(getopt -o hvif: -l help,version,stdin,verbose,file: -n "$MYBASENAME" -- "$@")
+retval="$?"
+if ! OK "$retval" ; then
+    # getopt heeft de foutmelding al op stderr gezet
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
 fi
 
-[ -n "$verbose" ] && echo
-endofoptions=""
-for arg in "$@"; do
-   
-    [ -n "$verbose" ] && echo "arg : $arg"
-    
-    case "$arg" in
-        
+# --- Stap 2: zet de genormaliseerde argumenten terug in $1, $2, ... ---
+eval set -- "$PARSED"
+
+# --- Stap 3: verwerk opties ---
+while true; do
+    case "$1" in
         -h|--help)
-            
-            if [ -z "$endofoptions" ]; then
-              show_usage
-              exit 0
-            fi
-            args+=("$arg")
+            HELP
+            exit 0
             ;;
-        
         -v|--version)
-            if [ -z "$endofoptions" ]; then
-              echo "$VERSION"
-              exit 0
-            fi
-            args+=("$arg")
+            echo "$MYBASENAME $VERSION"
+            exit 0
             ;;
-        
-        --verbose|--debug)
-        
-           if [ -n "$endofoptions" ]; then 
-             args+=("$arg") 
-           fi
-           
-           ;;
-        
-        --dryrun)
-            if [ -z "$endofoptions" ]; then
-              dryrun=1
-            else   
-              args+=("$arg")
-            fi
+        --verbose)
+          verbose="1"
+          shift
             ;;
-            
+
+        -i|--stdin)
+            stdin="1"
+            shift
+            ;;
+
+        -f|--file)
+            filename="$2"
+            ! FILEEXISTS "$filename"  && {
+                echo "$MYBASENAME: $filename does not exist." >&2
+                exit 123
+              }
+           [ ! -r "$filename" ] && {
+                echo "$MYBASENAME: cannot read file: $filename" >&2
+                exit 123
+              }
+            shift 2
+            ;;
+
         --)
-            if [ -z "$endofoptions" ]; then
-              shift
-              endofoptions="1" 
-              endofoptionstoggle="1"
-            else
-              args+=("$arg")
-            fi
+            shift
+            break
             ;;
-                
-    #    -*)
-    #        # what about a megative number ?
-    #        if [ -z "$endofoptions" ]; then
-    #          args+=("$arg")
-    #        else
-    #          echo "$MYBASENAME: Unknown option $arg" >&2
-    #          exit 123
-    #        fi
-    #        ;;
-          
-        *) 
-            args+=("$arg")
+        *)
+            echo "$MYBASENAME: internal error while parsing arguments" >&2
+            exit 123
             ;;
     esac
-    
 done
 
-if [ -n "$verbose" ] ; then
-  echo
-  echo "number of arguments : ${#args[@]}"
-  echo "stdin_content : $stdin_content"
-  for ((abc=0; abc<${#args[@]}; abc++)); do
-    echo "argument $abc : ${args[$((abc))]}"
-  done
-  echo
-fi
-
-# Valideer aantal argumenten
-if [ "${#args[@]}" -lt 2 ]; then
-    echo "$MYBASENAME: Need haystack and a needle" >&2
+if ! ISNULL "$stdin" && ! ISNULL "$filename" ; then
+    echo "$MYBASENAME: cannot use both -i/--stdin and -f/--file" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
     exit 123
 fi
 
-if [ "${#args[@]}" -gt 3 ]; then
-    echo "$MYBASENAME: Too many arguments" >&2
-    exit 123
+source=""
+havesource=""
+if ! ISNULL "$stdin" ; then
+  # Capture via de stopper-truc: trailing newline blijft behouden.
+  stopper=$'\x01__END__\x01'
+  source=$(cat; printf '%s' "$stopper")
+  source=${source%"$stopper"}
+  havesource=1
+else
+  if ! ISNULL "$filename" ; then
+     stopper=$'\x01__END__\x01'
+     source=$(cat -- "$filename"; printf '%s' "$stopper")
+     source=${source%"$stopper"}
+     havesource=1
+  fi
 fi
 
-INSTR "${args[@]}"
-exit $?
+[ -n "$verbose" ] && echo >&2
+[ -n "$verbose" ] && echo "\$# : $#" >&2
+[ -n "$verbose" ] && echo "havesource : $havesource" >&2
+
+if ! ISNULL "$havesource" ; then
+  # <needle> [<start>]
+  if [ $# -gt 2 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  if [ $# -lt 1 ]; then
+    echo "$MYBASENAME: need at least 1 argument (needle)" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  needle="$1"
+  if [ $# = 2 ]; then
+    start="$2"
+  else
+    start="1"
+  fi
+else
+  # <haystack> <needle> [<start>]
+  if [ $# -gt 3 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  if [ $# -lt 2 ]; then
+    echo "$MYBASENAME: need at least 2 arguments (haystack, needle)" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  source="$1"
+  needle="$2"
+  if [ $# = 3 ]; then
+    start="$3"
+  else
+    start="1"
+  fi
+fi
+
+[ -n "$verbose" ] && {
+  echo >&2
+  echo "source : $source" >&2
+  echo "needle : $needle" >&2
+  echo "start : $start" >&2
+}
+
+INSTR "$source" "$needle" "$start"
+# NB: $? (exit-status van de functie), NIET $! (PID van het laatste
+# achtergrondproces). Zie de LEFT NB over "numeric argument required".
+retval="$?"
+
+# retval 1 = "niet gevonden": de '0' is al geprint. De newline-policy
+# geldt óók hier (symmetrie-fix uit 1.0.3): bij een terminal volgt
+# netjes een newline, in pijpen/captures blijft het kale '0'.
+# NB: deze tak MOET vóór de OK-poort hieronder, anders wordt de
+# newline-lijn niet meer bereikt (exit 1 springt de main uit).
+if [ "$retval" -eq 1 ]; then
+    [ -t 1 ] && echo
+    exit 1
+fi
+
+# retval 123 enz. = echte fout: niets extra's, direct doorgooien.
+! OK "$retval" && exit "$retval"
+
+# NEWLINE POLICY (v1.1.0, template-breed): newline alléén wanneer
+# stdout een terminal is (grep/ls-idioom). Pijpen, captures en
+# bestanden krijgen rauwe data.
+# (Vroeger: ISNULL "$havesource" && echo — cli- of filtermodus
+# bepaalde het; nu bepaalt de BESTEMMING het.)
+[ -t 1 ] && echo
+exit 0

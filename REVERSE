@@ -1,269 +1,356 @@
 #!/bin/bash
 
-VERSION="0.20.18"
+# TEMPLATE-REGEL (besluit bij LEN): pin de locale bovenaan de tool.
+# C.UTF-8 zodat ${#string} en substring-expansies ALTIJD tekens tellen
+# en snijden, in elke omgeving — consistent met de hele familie.
+export LC_ALL=C.UTF-8
+
+# v1.0.0-migratie van fossiel 0.21. Semantiek ongewijzigd:
+#   - char-mode (geen delimiter): tekens in omgekeerde volgorde
+#   - token-mode (delimiter): token-volgorde omgekeerd, lege tokens
+#     blijven op hun plaats ("a,,b" -> "b,,a")
+# Moderniseringen:
+#   - MAPFILE heet SPLIT (template-naam)
+#   - printf i.p.v. echo (de fossiel echo'de zijn eigen terminal-
+#     newline; de main regelt de decoratie)
+#   - assembly met first-flag zodat LEADING lege tokens hun delimiter
+#     behouden (",a," -> ",a,", niet "a,")
+#   - hulpfout in de fossiel-help: "REVERSE --stdin" bestaat niet in
+#     de mal — dat is nu -i (met de gebruikelijke -- uitleg erbij)
+
+VERSION="1.0.0"
 MYBASENAME=$(basename "$0")
 
-char1=$'\x01'
-char2=$'\x02'
-char3=$'\x03'
-stopper="${char1}${char2}${char3}${char2}${char1}"
-
-show_usage() {
-    cat << EOF
-
-Usage: $MYBASENAME <text> [<delimiter>]
-
-Reverses a string. If delimiter is given, reverses tokens instead of characters.
-
-Parameters:
-  text        - The string to reverse (can be passed via pipe)
-  delimiter   - Optional: if given, split into tokens and reverse their order
-
-Examples:
-  $MYBASENAME "Hello world"              # -> dlrow olleH (characters)
-  $MYBASENAME "Hello world" " "          # -> world Hello (tokens)
-  $MYBASENAME "one,two,three" ','        # -> three,two,one
-  echo "abc" | $MYBASENAME               # -> cba
-  echo "one two three" | $MYBASENAME " " # -> three two one
-
-Options:
-  -h, --help           Show this help message
-  -v, --version        Show version information
-  
-  in case you want --help, --version or -- itself as an argument:
-  --                   End of options 
-          
-;°)
-  
-EOF
+OK() {
+    [ "$1" = "0" ] && return 0
+    return 1
 }
 
-# check only voor verbose & debug first.
-verbose=""
-debug=""
-for arg in "$@"; do
-    [ "$arg" = "--" ] && break
-    [ "$arg" = "--verbose" ] && verbose=1
-    [ "$arg" = "--debug" ] && set -x
-done
+FILEEXISTS()     { [[ -e "$1" ]]; }
 
-if [ -n "$verbose" ] ; then
-  echo
-  echo "$MYBASENAME"
-  echo
-  echo "All arguments one by one:"
-  abc=1
-  for arg in "$@"; do
-    echo "$abc : $arg"
-    ((abc ++))
-  done
-fi  
+ISNULL() {
+    # Check of variabele niet bestaat OF leeg is
+    [ -z "${1}" ]
+}
 
-MAPFILE() {
-    
-    # Gebruik:
-    # haystack="-1--test-3-"
-    # delimiter="--"
-    # MAPFILE "$haystack" "$delimiter" "fields" 
-    # for (( i=0; i<${#fields[@]}; i++ )); do
-    #     echo "$i : '${fields[$i]}'"
-    # done
-    
-    # Check of er een array naam is meegegeven
-    if [[ -z "$3" ]]; then
-        echo "MYBASENAME: $MYBASENAME in function ${0##*/}: No array name given." >&2
-        exit 123
-    fi
-    
+SPLIT() {
+
+    # Array-vuller (template-naam; in de fossiel heette hij MAPFILE).
+    # Vult output_array 1-based; LEEGE tokens worden bewaard.
+
     local string="$1"
     local delimiter="$2"
-    local -n output_array="$3"  # nameref naar array
-    
-    [ -n "$debug" ] && echo 
-    [ -n "$debug" ] && echo "function MAPFILE"
-    [ -n "$debug" ] && echo 
-    [ -n "$debug" ] && echo "string : $string"
-    [ -n "$debug" ] && echo "delimiter : =>$delimiter<="
-    [ -n "$debug" ] && echo "output_array : $output_array"
-    
+
+    if (( ${#delimiter} == 0 )); then
+      echo "$MYBASENAME: SPLIT: empty delimiter" >&2
+      return 123
+    fi
+
+    if ISNULL "$3"; then
+        echo "$MYBASENAME: SPLIT: no array name given" >&2
+        return 123
+    fi
+    local -n output_array="$3"
+
+    [ -n "$verbose" ] && echo >&2
+    [ -n "$verbose" ] && echo "function SPLIT" >&2
+    [ -n "$verbose" ] && echo >&2
+    [ -n "$verbose" ] && echo "string : $string" >&2
+    [ -n "$verbose" ] && echo "delimiter : =>$delimiter<=" >&2
+
     output_array=()
-    local current=""
-    local abc=0
     local dlen=${#delimiter}
     local slen=${#string}
-    local bcd=1  # start op index 1
-    
-    while [[ $abc -lt $slen ]]; do
-        # Check if we have delimiter at position i
+
+    local start=0
+    local abc=0
+    local idx=1
+
+    while (( abc < slen )); do
         if [[ "${string:$abc:$dlen}" == "$delimiter" ]]; then
-            output_array["$bcd"]="$current"
-            current=""
+            output_array["$idx"]="${string:$start:$((abc-start))}"
             ((abc += dlen))
-            ((bcd++))
+            ((idx++))
+            start=$abc
         else
-            current+="${string:$abc:1}"
             ((abc++))
         fi
     done
 
-    output_array["$bcd"]="$current"
-    ((bcd++))
-    
-    [ -n "$debug" ] && echo 
-    [ -n "$debug" ] && echo "aantal : ${#output_array[@]}" 
-    if [ -n "$debug" ] ; then
+    output_array["$idx"]="${string:$start}"
+    ((idx++))
+
+    [ -n "$verbose" ] && echo >&2
+    [ -n "$verbose" ] && echo "aantal : ${#output_array[@]}" >&2
+    if [ -n "$verbose" ] ; then
       for (( abc=1; abc<=${#output_array[@]}; abc++ )); do
-        echo "$abc : '${output_array[$abc]}'"
+        echo "$abc : '${output_array[$abc]}'" >&2
       done
     fi
-   
+}
+
+HELP() {
+    # NB: de heredoc is unquoted (variabelen $MYBASENAME moeten wel
+    # expanden), dus alle DOLLAR-tekens die LETTERLIJK in de help
+    # moeten staan zijn ge-escaped met backslash.
+    cat << EOF
+
+Usage:
+  $MYBASENAME <text> [<delimiter>]
+  echo <text> | $MYBASENAME -i [<delimiter>]
+  $MYBASENAME -f <file> [<delimiter>]
+
+Reverses <text>. Without a delimiter, the CHARACTERS are reversed.
+With a delimiter, the TOKENS are reversed (their order flips, the
+tokens themselves stay intact and empty tokens stay where they
+land).
+
+Parameters:
+  text        - The string to reverse. Can be given as the first
+                argument, via a pipe with option -i/--stdin, or from
+                a file with option -f/--file.
+  delimiter   - Optional: switches to TOKEN mode. An EMPTY delimiter
+                ("") means character mode (the default).
+
+Output and exit codes:
+  Result          : the reversed text, exit 0
+  Empty input     : no output, exit 0 (empty rule: silent)
+  Usage error     : error on stderr, exit 123
+
+Options:
+  -h, --help         Show this help message
+  -v, --version      Show version information
+  --verbose          Show some verbose information (to stderr)
+  -i, --stdin        Take <text> from stdin.
+  -f, --file <file>  Take <text> from <file>.
+  --                 End of options: everything AFTER it is taken
+                     literally (no option processing).
+
+Argument conventions:
+  Without -i/-f :  <text> [<delimiter>]
+  With    -i    :  [<delimiter>]
+  With    -f    :  [<delimiter>]
+
+  -i and -f are mutually exclusive.
+
+Examples:
+  $MYBASENAME "Hello world"          # -> dlrow olleH (characters)
+  $MYBASENAME "Hello world" " "      # -> world Hello (tokens)
+  $MYBASENAME "one,two,three" ","    # -> three,two,one
+  $MYBASENAME "a,,b" ","             # -> b,,a (empty tokens travel
+                                      #    WITH the reversal)
+  $MYBASENAME "ab," ","              # -> ,ab (leading empty token
+                                      #    keeps its delimiter)
+  echo "abc" | $MYBASENAME -i        # -> cba (NOTE: the trailing
+                                      #    newline of an echo-pipe is
+                                      #    a character too: it flips
+                                      #    to the FRONT. Use printf
+                                      #    for a clean reverse.)
+  printf 'abc' | $MYBASENAME -i      # -> cba
+  $MYBASENAME -- "-abc"              # -> cba- (words may start with
+                                      #    a minus: protect with --)
+
+Relationship to the family:
+  REVERSE is the mirror tool: LEFT/RIGHT cut, MID extracts, REVERSE
+  flips. Token mode shares SPLIT/TOKEN's field engine (empty tokens
+  preserved), character mode is pure locale-pinned flipping.
+
+Notes:
+  - An echo-pipe adds a trailing newline; that newline is DATA and
+    ends up at the FRONT of the reversed result. Use printf when
+    that bothers you.
+  - In token mode the delimiter is reconstructed literally — round-
+    trips are exact.
+  - Positions and characters are counted as characters, not bytes
+    (locale pinned: C.UTF-8).
+  - NEWLINE POLICY (template-wide): a trailing newline is printed
+    only when stdout is a terminal (like grep/ls). Pipes, command
+    substitutions and files always receive raw data.
+  - EMPTY RULE (template-wide): an empty-but-legal result prints
+    NOTHING — not even the bare newline on a terminal.
+  - -f reads the file and writes to stdout; the file is not modified.
+  - The file must exist and be readable.
+
+EOF
 }
 
 REVERSE() {
-    
+
+    # Spiegel: char-mode per teken, token-mode via SPLIT.
+    #
+    # NB 1: assembly met first-flag — een leidend LEEG token behoudt
+    # z'n delimiter ("ab," -> ",ab", ",a," blijft ",a,").
+    # NB 2: output via printf ZONDER newline (main regelt decoratie).
+    # NB 3: return 0 expliciet (LEFT NB 2).
+    # NB 4: lege haystack -> stil, exit 0 (empty rule via main).
+
     local haystack="$1"
     local delimiter="$2"
     local result=""
-    
+
     if [ -z "$haystack" ]; then
         return 0
     fi
-    
+
     if [ -z "$delimiter" ]; then
-        # CHARACTER MODE: reverse elk karakter
+        # CHARACTER MODE
         local len=${#haystack}
+        local i
         for ((i=len-1; i>=0; i--)); do
             result+="${haystack:$i:1}"
         done
     else
-        # TOKEN MODE: reverse tokens
-      
-        # Split op delimiter 
-        MAPFILE "$haystack" "$delimiter" "fields"
-        
-        # Bouw resultaat in omgekeerde volgorde
-        for ((abc=${#fields[@]}; abc>=1; abc--)); do
-            if [ -n "$result" ]; then
-                result+="$delimiter"
+        # TOKEN MODE
+        local fields=()
+        ! SPLIT "$haystack" "$delimiter" "fields" && return 123
+        local count=${#fields[@]}
+        local abc
+        local first=1
+        for ((abc=count; abc>=1; abc--)); do
+            if [ "$first" = 1 ]; then
+                result="${fields[$abc]}"
+                first=0
+            else
+                result+="$delimiter${fields[$abc]}"
             fi
-            result+="${fields[$abc]}"
         done
     fi
-    
-    echo "$result"
-    
+
+    if ! ISNULL "$result" ; then
+        printf "%s" "$result"
+        resulthasdata=1               # EMPTY RULE-sein
+    else
+        [ -n "$verbose" ] && echo "resultaat leeg: stil (empty rule)." >&2
+    fi
+
+    return 0
+
 }
 
-# MAIN 
-args=()
-
-#
-stdin_content=""
-# Check voor pipe input
-if IFS='' read -t 0.01 -r -n 1 eerste_karakter; then
-    # Er is daadwerkelijk data. Lees de rest, voeg de marker toe en knip 'm er weer af. (grab the newline)
-    rest=$(cat; echo "$stopper")
-    stdin_content="${eerste_karakter}${rest}"
-    # Verwijder marker + eventuele newline
-    stdin_content="${stdin_content%$stopper}"
-    stdin_content="${stdin_content%$'\n'}"
-    # we willen "" toch NIET vangen.
-    if [ -n "$stdin_content" ]; then
-      args+=("$stdin_content")
-    fi
- else
-   # pipe or file
-   # bacon (en anderen) openen een pipe intern. beiden (-p en -f ) reageren daarop. (f°ck bacon)
-   if [ -p /dev/stdin ] || [ -f /dev/stdin ] ; then
-     stdin_content=$(cat; echo "$stopper")
-     stdin_content="${stdin_content%$stopper}"
-     stdin_content="${stdin_content%$'\n'}"
-     # we willen "" toch NIET vangen.
-     if [ -n "$stdin_content" ]; then
-       args+=("$stdin_content")
-     fi
-   fi
+# --- Stap 1: laat getopt de argumenten normaliseren ---
+PARSED=$(getopt -o hvif: -l help,version,stdin,verbose,file: -n "$MYBASENAME" -- "$@")
+retval="$?"
+if ! OK "$retval" ; then
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
 fi
 
-[ -n "$verbose" ] && echo
-endofoptions=""
-for arg in "$@"; do
-   
-    [ -n "$verbose" ] && echo "arg : $arg"
-    
-    case "$arg" in
-        
+# --- Stap 2: zet de genormaliseerde argumenten terug in $1, $2, ... ---
+eval set -- "$PARSED"
+
+# --- Stap 3: verwerk opties ---
+while true; do
+    case "$1" in
         -h|--help)
-            
-            if [ -z "$endofoptions" ]; then
-              show_usage
-              exit 0
-            fi
-            args+=("$arg")
+            HELP
+            exit 0
             ;;
-        
         -v|--version)
-            if [ -z "$endofoptions" ]; then
-              echo "$VERSION"
-              exit 0
-            fi
-            args+=("$arg")
+            echo "$MYBASENAME $VERSION"
+            exit 0
             ;;
-        
-        --verbose|--debug)
-        
-           if [ -n "$endofoptions" ]; then 
-             args+=("$arg") 
-           fi
-           
-           ;;
-        
-        --dryrun)
-            if [ -z "$endofoptions" ]; then
-              dryrun=1
-            else   
-              args+=("$arg")
-            fi
+        --verbose)
+            verbose="1"
+            shift
             ;;
-            
+        -i|--stdin)
+            stdin="1"
+            shift
+            ;;
+        -f|--file)
+            filename="$2"
+            ! FILEEXISTS "$filename"  && {
+                echo "$MYBASENAME: $filename does not exist." >&2
+                exit 123
+              }
+           [ ! -r "$filename" ] && {
+                echo "$MYBASENAME: cannot read file: $filename" >&2
+                exit 123
+              }
+            shift 2
+            ;;
         --)
-            if [ -z "$endofoptions" ]; then
-              shift
-              endofoptions="1" 
-              endofoptionstoggle="1"
-            else
-              args+=("$arg")
-            fi
+            shift
+            break
             ;;
-                
-    #    -*)
-    #        # what about a megative number ?
-    #        if [ -z "$endofoptions" ]; then
-    #          args+=("$arg")
-    #        else
-    #          echo "$MYBASENAME: Unknown option $arg" >&2
-    #          exit 123
-    #        fi
-    #        ;;
-          
-        *) 
-            args+=("$arg")
+        *)
+            echo "$MYBASENAME: internal error while parsing arguments" >&2
+            exit 123
             ;;
     esac
-    
 done
 
-# Valideer aantal argumenten
-if [ "${#args[@]}" -lt 1 ]; then
-    echo "$MYBASENAME: Need at least text" >&2
+if ! ISNULL "$stdin" && ! ISNULL "$filename" ; then
+    echo "$MYBASENAME: cannot use both -i/--stdin and -f/--file" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
     exit 123
 fi
 
-if [ "${#args[@]}" -gt 2 ]; then
-    echo "$MYBASENAME: Too many arguments" >&2
-    exit 123
+source=""
+havesource=""
+if ! ISNULL "$stdin" ; then
+  stopper=$'\x01__END__\x01'
+  source=$(cat; printf '%s' "$stopper")
+  source=${source%"$stopper"}
+  havesource=1
+else
+  if ! ISNULL "$filename" ; then
+     stopper=$'\x01__END__\x01'
+     source=$(cat -- "$filename"; printf '%s' "$stopper")
+     source=${source%"$stopper"}
+     havesource=1
+  fi
 fi
 
-# Roep REVERSE aan
-REVERSE "${args[@]}"
-exit $?
+[ -n "$verbose" ] && echo >&2
+[ -n "$verbose" ] && echo "\$# : $#" >&2
+[ -n "$verbose" ] && echo "havesource : $havesource" >&2
+
+if ! ISNULL "$havesource" ; then
+  # [<delimiter>]
+  if [ $# -gt 1 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  delimiter=""
+  if [ $# = 1 ]; then
+    delimiter="$1"
+  fi
+else
+  # <text> [<delimiter>]
+  if [ $# -gt 2 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  if [ $# -lt 1 ]; then
+    echo "$MYBASENAME: need at least 1 argument (text)" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  source="$1"
+  delimiter=""
+  if [ $# = 2 ]; then
+    delimiter="$2"
+  fi
+fi
+
+[ -n "$verbose" ] && {
+  echo >&2
+  echo "source : $source" >&2
+  echo "delimiter : =>$delimiter<=" >&2
+}
+
+resulthasdata=""
+
+REVERSE "$source" "$delimiter"
+# NB: $? (exit-status van de functie), NIET $! — zie de LEFT NB.
+retval="$?"
+
+! OK "$retval" && exit "$retval"
+
+# NEWLINE POLICY + EMPTY RULE: newline alléén naar een terminal én
+# alleen als er data geprint is.
+[ -t 1 ] && [ -n "$resulthasdata" ] && echo
+exit 0

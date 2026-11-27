@@ -1,245 +1,344 @@
 #!/bin/bash
 
-VERSION="0.20.19"
+# TEMPLATE-REGEL (besluit bij LEN): pin de locale bovenaan de tool.
+export LC_ALL=C.UTF-8
+
+# v1.0.0-migratie van fossiel 0.20.19. Semantiek GROTENDEELS
+# ongewijzigd, met één bewuste familiewijziging:
+#   - CHAR <text> <start> [<end>]: tekens op posities, start 1-based,
+#     negatief = vanaf het einde, end inclusief (default: start),
+#     begin/eind automatisch omgezet zodat start <= end (fossiel
+#     zwaaide de swap zo nodig om — bewaard), clamp op [0, len-1],
+#     en resultaat per teken geassembleerd.
+#   - FAMILIEWIJZIGING: start = 0 -> 123 (de fossiel liet 0 stilletjes
+#     als 1 doorglippen via de -gt 0-check). 1-based tellen begint
+#     bij 1: TALLY's position-les, RIP's start-les, INSERT-les.
+#     End = 0 blijft legaal (einde van tevoren = leeg resultaat);
+#     alleen de START is een adres.
+#   - GUARD: beide posities moeten integers zijn; de fossiel crashte
+#     met exit 2 bij rommel — nu nette 123.
+#   - Moderniseringen: printf i.p.v. echo (de fossiel gebruikte een
+#     UITGECOMMENTE printf en echo'de alsnog), empty rule, [-t 1],
+#     stopper-truc, -i/-f, de hele mal.
+
+VERSION="1.0.1"
 MYBASENAME=$(basename "$0")
 
-char1=$'\x01'
-char2=$'\x02'
-char3=$'\x03'
-stopper="${char1}${char2}${char3}${char2}${char1}"
+OK() {
+    [ "$1" = "0" ] && return 0
+    return 1
+}
 
-show_usage() {
+FILEEXISTS()     { [[ -e "$1" ]]; }
+
+ISNULL() {
+    [ -z "${1}" ]
+}
+
+HELP() {
     cat << EOF
 
-Usage: $MYBASENAME <text> <start> [<end>]
+Usage:
+  $MYBASENAME <text> <start> [<end>]
+  echo <text> | $MYBASENAME -i <start> [<end>]
+  $MYBASENAME -f <file> <start> [<end>]
 
-Returns character(s) at specified position(s).
+Returns the character(s) at the given position(s) of <text>.
+Without <end>: the single character at <start>.
+With <end>: the characters from <start> through <end> (inclusive).
 
 Parameters:
-  text        - The string to extract from (can be passed via pipe)
-  start       - Position to start (1 = first, -1 = last)
-  end         - Optional: end position (inclusive)
+  text        - The string to extract from. Can be given as the first
+                argument, via a pipe with option -i/--stdin, or from
+                a file with option -f/--file.
+  start       - Position to start (1 = first character).
+                Negative N = N characters before the end
+                (-1 = last character).
+                0 = INVALID (exit 123): counting starts at 1.
+                Must be an integer, exit 123 otherwise.
+  end         - Optional: end position (inclusive). Same numbering:
+                positive counts from the start, negative from the
+                end (-1 = last). Default: <start> (a single
+                character).
+                If start > end, BOTH ARE SWAPPED (the fossil did
+                this; kept as mercy, not error).
+                0 as end is legal and yields an empty result
+                (see "Output": only the START is an address, the
+                end is a boundary).
+
+Output and exit codes:
+  Characters     : the extracted slice, exit 0
+  Empty result   : no output, exit 0 (empty rule: silent) — e.g.
+                    a range that clamps away completely, or end 0
+  Usage error    : error on stderr, exit 123 (non-integer positions,
+                    start = 0)
+
+Options:
+  -h, --help         Show this help message
+  -v, --version      Show version information
+  --verbose          Show some verbose information (to stderr)
+  -i, --stdin        Take <text> from stdin.
+  -f, --file <file>  Take <text> from <file>.
+  --                 End of options: everything AFTER it is taken
+                     literally (no option processing).
+
+Argument conventions:
+  Without -i/-f :  <text> <start> [<end>]
+  With    -i    :  <start> [<end>]
+  With    -f    :  <start> [<end>]
+
+  -i and -f are mutually exclusive.
+
+IMPORTANT — negative positions start with a minus sign:
+  getopt treats every argument starting with "-" as an option.
+  Protect with -- BEFORE the first such argument:
+
+  $MYBASENAME "hello" -- -1     # correct
+  $MYBASENAME "hello" -1        # ERROR: "-1" is parsed as option!
 
 Examples:
   $MYBASENAME "hello" 2           # -> e
-  $MYBASENAME "hello" -1          # -> o
+  $MYBASENAME "hello" -- -1       # -> o (last character)
   $MYBASENAME "hello" 2 4         # -> ell
-  $MYBASENAME "hello" 2 -1        # -> ello (2 to last)
-  $MYBASENAME "hello" -3 -1       # -> llo (last three)
-  
-Options:
-  -h, --help           Show this help message
-  -v, --version        Show version information
-  
-  in case you want --help, --version or -- itself as an argument:
-  --                   End of options 
-          
-;°)
-  
+  $MYBASENAME "hello" 2 -- -1     # -> ello (2 through last)
+  $MYBASENAME "hello" -- -3 -1    # -> llo (last three)
+  $MYBASENAME "hello" 4 2         # -> ell (swapped, not error!)
+  $MYBASENAME "hello" 99          # -> (nothing: clamped away)
+  $MYBASENAME "hello" 3 99        # -> llo (clamp to the end)
+  $MYBASENAME "" 1                # -> (nothing: empty source)
+  echo "hello" | $MYBASENAME -i 2 # -> e
+                                   #    (NOTE: an echo-pipe adds a
+                                   #    trailing newline — position 6
+                                   #    is that newline. Use printf
+                                   #    for clean data.)
+
+Relationship to the family:
+  CHAR is MID's little brother: MID takes a start AND a length,
+  CHAR takes a start and (optionally) an end POSITION. CHAR s 1 is
+  LEFT s 1 in disguise. For new code, MID and LEFT are the richer
+  tools — CHAR stays for compatibility with the fossil collection.
+
+Notes:
+  - Positions are characters, not bytes (locale pinned: C.UTF-8).
+  - Both endpoints clamp to the string: a start beyond the end
+    extracts nothing, an end beyond the end extracts through the
+    last character.
+  - The swap rule (start > end) is inherited mercy from the fossil:
+    it returns the range in order instead of failing.
+  - A trailing newline from stdin or a file is DATA — it occupies
+    the last position and can be extracted like any character.
+  - NEWLINE POLICY (template-wide): a trailing newline is printed
+    only when stdout is a terminal (like grep/ls). Pipes, command
+    substitutions and files always receive raw data.
+  - EMPTY RULE (template-wide): an empty-but-legal result prints
+    NOTHING — not even the bare newline on a terminal.
+  - -f reads the file and writes to stdout; the file is not modified.
+  - The file must exist and be readable.
+
 EOF
 }
 
-# check only voor verbose & debug first.
-verbose=""
-debug=""
-for arg in "$@"; do
-    [ "$arg" = "--" ] && break
-    [ "$arg" = "--verbose" ] && verbose=1
-    [ "$arg" = "--debug" ] && set -x
-done
-
-if [ -n "$verbose" ] ; then
-  echo
-  echo "$MYBASENAME"
-  echo
-  echo "All arguments one by one:"
-  abc=1
-  for arg in "$@"; do
-    echo "$abc : $arg"
-    ((abc ++))
-  done
-fi  
-
 CHAR() {
-    
+
+    # Extraheer tekens op positie(s); 1-based, negatief = vanaf het
+    # einde, end inclusief, swap-barmhartigheid, clamps.
+    #
+    # NB 1: start = 0 -> 123 (familiewijziging, 1-based-les). end = 0
+    # blijft legaal (grens, geen adres) -> leeg resultaat.
+    # NB 2: swap: start > end wordt omgedraaid (fossiel-barmhartigheid).
+    # NB 3: clamps zijn genade: start < 0 -> 0; end >= len -> len-1.
+    # NB 4: printf ZONDER newline; return 0 expliciet (LEFT NB 2).
+
     local string="$1"
     local start="$2"
-    local end="${3:-$2}"
+    local end="$3"
     local len=${#string}
-    
-   #   echo "DEBUG: len=$len" >&2
-   #   echo "DEBUG: string als bytes:" >&2
-   #   for ((i=0; i<len; i++)); do
-   #       char="${string:$i:1}"
-   #       printf "  %d: '%s' (ASCII %d)\n" $((i+1)) "$char" "'$char" >&2
-   #   done
-    
-    # Validatie
+
+    # Validatie: integers vereist
     if [[ ! "$start" =~ ^-?[0-9]+$ ]] || [[ ! "$end" =~ ^-?[0-9]+$ ]]; then
-        echo "$MYBASENAME: Positions must be integers" >&2
+        echo "$MYBASENAME: positions must be integers" >&2
         return 123
     fi
-    
-    # Converteer naar 0-based indices
+
+    # start = 0 is ongeldig (NB 1); end = 0 is legaal
+    if [ "$start" -eq 0 ]; then
+        echo "$MYBASENAME: start can not be 0" >&2
+        return 123
+    fi
+
+    # Converteer naar 0-based
     if [ "$start" -gt 0 ]; then
         start=$((start - 1))
-    elif [ "$start" -lt 0 ]; then
+    else
         start=$((len + start))
     fi
-    
     if [ "$end" -gt 0 ]; then
         end=$((end - 1))
     elif [ "$end" -lt 0 ]; then
         end=$((len + end))
     fi
-    
-    # Zorg dat start <= end
+    # end = 0 blijft 0 (vóór het begin -> leeg resultaat, NB 1)
+
+    # Swap indien nodig (NB 2)
     if [ "$start" -gt "$end" ]; then
         local tmp="$start"
         start="$end"
         end="$tmp"
     fi
-    
-    # Check of binnen bereik
+
+    # Clamps (NB 3)
     [ "$start" -lt 0 ] && start=0
     [ "$end" -ge "$len" ] && end=$((len - 1))
-    
-    # Extract karakters
+
+    # Extract per teken
     local result=""
+    local i
     for ((i=start; i<=end; i++)); do
         result+="${string:$i:1}"
     done
-    
-    # Alleen output als resultaat niet leeg is
-    if [ -n "$result" ]; then
-        # Gebruik printf om extra newline te voorkomen
-       #  printf "%s" "$result"
-       echo "$result"
+
+    if ! ISNULL "$result" ; then
+        printf "%s" "$result"
+        resulthasdata=1               # EMPTY RULE-sein
+    else
+        [ -n "$verbose" ] && echo "resultaat leeg: stil (empty rule)." >&2
     fi
-    
+
+    return 0
+
 }
 
-# MAIN 
-args=()
-
-#
-stdin_content=""
-# Check voor pipe input
-if IFS='' read -t 0.01 -r -n 1 eerste_karakter; then
-    # Er is daadwerkelijk data. Lees de rest, voeg de marker toe en knip 'm er weer af. (grab the newline)
-    rest=$(cat; echo "$stopper")
-    stdin_content="${eerste_karakter}${rest}"
-    # Verwijder marker + eventuele newline
-    stdin_content="${stdin_content%$stopper}"
-    stdin_content="${stdin_content%$'\n'}"
-    # we willen "" toch NIET vangen.
-    if [ -n "$stdin_content" ]; then
-      args+=("$stdin_content")
-    fi
- else
-   # pipe or file
-   # bacon (en anderen) openen een pipe intern. beiden (-p en -f ) reageren daarop. (f°ck bacon)
-   if [ -p /dev/stdin ] || [ -f /dev/stdin ] ; then
-     stdin_content=$(cat; echo "$stopper")
-     stdin_content="${stdin_content%$stopper}"
-     stdin_content="${stdin_content%$'\n'}"
-     # we willen "" toch NIET vangen.
-     if [ -n "$stdin_content" ]; then
-       args+=("$stdin_content")
-     fi
-   fi
+# --- Stap 1: laat getopt de argumenten normaliseren ---
+PARSED=$(getopt -o hvif: -l help,version,stdin,verbose,file: -n "$MYBASENAME" -- "$@")
+retval="$?"
+if ! OK "$retval" ; then
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
 fi
 
-[ -n "$verbose" ] && echo
-endofoptions=""
-for arg in "$@"; do
-   
-    [ -n "$verbose" ] && echo "arg : $arg"
-    
-    case "$arg" in
-        
+# --- Stap 2: zet de genormaliseerde argumenten terug in $1, $2, ... ---
+eval set -- "$PARSED"
+
+# --- Stap 3: verwerk opties ---
+while true; do
+    case "$1" in
         -h|--help)
-            
-            if [ -z "$endofoptions" ]; then
-              show_usage
-              exit 0
-            fi
-            args+=("$arg")
+            HELP
+            exit 0
             ;;
-        
         -v|--version)
-            if [ -z "$endofoptions" ]; then
-              echo "$VERSION"
-              exit 0
-            fi
-            args+=("$arg")
+            echo "$MYBASENAME $VERSION"
+            exit 0
             ;;
-        
-        --verbose|--debug)
-        
-           if [ -n "$endofoptions" ]; then 
-             args+=("$arg") 
-           fi
-           
-           ;;
-        
-        --dryrun)
-            if [ -z "$endofoptions" ]; then
-              dryrun=1
-            else   
-              args+=("$arg")
-            fi
+        --verbose)
+            verbose="1"
+            shift
             ;;
-            
+        -i|--stdin)
+            stdin="1"
+            shift
+            ;;
+        -f|--file)
+            filename="$2"
+            ! FILEEXISTS "$filename"  && {
+                echo "$MYBASENAME: $filename does not exist." >&2
+                exit 123
+              }
+           [ ! -r "$filename" ] && {
+                echo "$MYBASENAME: cannot read file: $filename" >&2
+                exit 123
+              }
+            shift 2
+            ;;
         --)
-            if [ -z "$endofoptions" ]; then
-              shift
-              endofoptions="1" 
-              endofoptionstoggle="1"
-            else
-              args+=("$arg")
-            fi
+            shift
+            break
             ;;
-                
-    #    -*)
-    #        # what about a megative number ?
-    #        if [ -z "$endofoptions" ]; then
-    #          args+=("$arg")
-    #        else
-    #          echo "$MYBASENAME: Unknown option $arg" >&2
-    #          exit 123
-    #        fi
-    #        ;;
-          
-        *) 
-            args+=("$arg")
+        *)
+            echo "$MYBASENAME: internal error while parsing arguments" >&2
+            exit 123
             ;;
     esac
-    
 done
 
-if [ -n "$verbose" ] ; then
-  echo
-  echo "number of arguments : ${#args[@]}"
-  echo "stdin_content : =>$stdin_content<="
-  for ((abc=0; abc<${#args[@]}; abc++)); do
-    echo "argument $abc : =>${args[$((abc))]}<="
-  done
-  echo
-fi
-
-# Valideer aantal argumenten
-if [ "${#args[@]}" -lt 2 ]; then
-    echo "$MYBASENAME: Need at least text and start position" >&2
-    # show_usage
+if ! ISNULL "$stdin" && ! ISNULL "$filename" ; then
+    echo "$MYBASENAME: cannot use both -i/--stdin and -f/--file" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
     exit 123
 fi
 
-if [ "${#args[@]}" -gt 3 ]; then
-    echo "$MYBASENAME: Too many arguments" >&2
-    # show_usage
-    exit 123
+source=""
+havesource=""
+if ! ISNULL "$stdin" ; then
+  stopper=$'\x01__END__\x01'
+  source=$(cat; printf '%s' "$stopper")
+  source=${source%"$stopper"}
+  havesource=1
+else
+  if ! ISNULL "$filename" ; then
+     stopper=$'\x01__END__\x01'
+     source=$(cat -- "$filename"; printf '%s' "$stopper")
+     source=${source%"$stopper"}
+     havesource=1
+  fi
 fi
 
-CHAR "${args[@]}"
-exit $?
+[ -n "$verbose" ] && echo >&2
+[ -n "$verbose" ] && echo "\$# : $#" >&2
+[ -n "$verbose" ] && echo "havesource : $havesource" >&2
+
+if ! ISNULL "$havesource" ; then
+  # <start> [<end>]
+  if [ $# -gt 2 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  if [ $# -lt 1 ]; then
+    echo "$MYBASENAME: need at least 1 argument (start)" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  start="$1"
+  end="$1"
+  if [ $# = 2 ]; then
+    end="$2"
+  fi
+else
+  # <text> <start> [<end>]
+  if [ $# -gt 3 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  if [ $# -lt 2 ]; then
+    echo "$MYBASENAME: need at least 2 arguments (text, start)" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  source="$1"
+  start="$2"
+  end="$2"
+  if [ $# = 3 ]; then
+    end="$3"
+  fi
+fi
+
+[ -n "$verbose" ] && {
+  echo >&2
+  echo "source : $source" >&2
+  echo "start : $start" >&2
+  echo "end : $end" >&2
+}
+
+resulthasdata=""
+
+CHAR "$source" "$start" "$end"
+# NB: $? (exit-status van de functie), NIET $! — zie de LEFT NB.
+retval="$?"
+
+! OK "$retval" && exit "$retval"
+
+# NEWLINE POLICY + EMPTY RULE.
+[ -t 1 ] && [ -n "$resulthasdata" ] && echo
+exit 0

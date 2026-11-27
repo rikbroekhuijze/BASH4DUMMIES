@@ -1,209 +1,324 @@
 #!/bin/bash
 
-VERSION="0.20.18"
+# TEMPLATE-REGEL (besluit bij LEN): pin de locale bovenaan de tool.
+# C.UTF-8 zodat ${#string} en substring-expansies ALTIJD tekens tellen
+# en snijden, in elke omgeving — consistent met de hele familie.
+export LC_ALL=C.UTF-8
+
+VERSION="1.2.1"
 MYBASENAME=$(basename "$0")
 
-char1=$'\x01'
-char2=$'\x02'
-char3=$'\x03'
-stopper="${char1}${char2}${char3}${char2}${char1}"
+OK() {
+    [ "$1" = "0" ] && return 0
+    return 1
+}
 
-show_usage() {
+FILEEXISTS()     { [[ -e "$1" ]]; }
+
+ISNULL() {
+    # Check of variabele niet bestaat OF leeg is
+    [ -z "${1}" ]
+}
+
+SPLIT() {
+
+    # Gebruik:
+    # SPLIT "$haystack" "$delimiter" "fields"
+    # for (( pos=1; pos<=${#fields[@]}; pos++ )); do
+    #     echo "$pos : '${fields[$pos]}'"
+    # done
+
+    local string="$1"
+    local delimiter="$2"
+
+    if (( ${#delimiter} == 0 )); then
+      echo "$MYBASENAME: SPLIT: empty delimiter" >&2
+      return 123
+    fi
+
+    if ISNULL "$3"; then
+        echo "$MYBASENAME: SPLIT: no array name given" >&2
+        return 123
+    fi
+    local -n output_array="$3"
+
+    [ -n "$verbose" ] && echo >&2
+    [ -n "$verbose" ] && echo "function SPLIT" >&2
+    [ -n "$verbose" ] && echo >&2
+    [ -n "$verbose" ] && echo "string : $string" >&2
+    [ -n "$verbose" ] && echo "delimiter : =>$delimiter<=" >&2
+
+    output_array=()
+    local dlen=${#delimiter}
+    local slen=${#string}
+
+    local start=0
+    local abc=0
+    local idx=1
+
+    while (( abc < slen )); do
+        if [[ "${string:$abc:$dlen}" == "$delimiter" ]]; then
+            output_array["$idx"]="${string:$start:$((abc-start))}"
+            ((abc += dlen))
+            ((idx++))
+            start=$abc
+        else
+            ((abc++))
+        fi
+    done
+
+    output_array["$idx"]="${string:$start}"
+    ((idx++))
+
+    [ -n "$verbose" ] && echo >&2
+    [ -n "$verbose" ] && echo "aantal : ${#output_array[@]}" >&2
+    if [ -n "$verbose" ] ; then
+      for (( abc=1; abc<=${#output_array[@]}; abc++ )); do
+        echo "$abc : '${output_array[$abc]}'" >&2
+      done
+    fi
+}
+
+HELP() {
     cat << EOF
 
-Usage: $MYBASENAME <string> [<delimiter>]
+Usage:
+  $MYBASENAME <string> [<delimiter>]
+  echo <string> | $MYBASENAME -i [<delimiter>]
+  $MYBASENAME -f <file> [<delimiter>]
 
 Collapses multiple consecutive delimiters into a single delimiter.
+Leading and trailing delimiters are removed as well.
 Default delimiter is space.
 
 Parameters:
-  string      - The string to collapse (can be passed via pipe)
+  string      - The string to collapse. Can be given as the first argument,
+                via a pipe with option -i/--stdin, or from a file with
+                option -f/--file.
   delimiter   - Optional: character(s) that separate tokens (default: space)
+
+Options:
+  -h, --help         Show this help message
+  -v, --version      Show version information
+  --verbose          Show some verbose information (to stderr)
+  -i, --stdin        Take <string> from stdin.
+  -f, --file <file>  Take <string> from <file>.
+  --                 End of options
+
+Argument conventions:
+  Without -i/-f :  <string> [<delimiter>]
+  With    -i    :  [<delimiter>]             (string comes from stdin)
+  With    -f    :  [<delimiter>]             (string comes from file)
+
+  -i and -f are mutually exclusive.
 
 Examples:
   $MYBASENAME "one    two   three"              # -> one two three
   $MYBASENAME "one,,,two,,,three" ','           # -> one,two,three
-  $MYBASENAME "one  two  three  "               # -> one two three (no trailing)
-  echo "one    two   three" | $MYBASENAME       # -> one two three
-  $MYBASENAME $'one\n\n\ntwo\n\nthree' $'\n'    # -> one\ntwo\nthree
+  $MYBASENAME "one  two  three  "               # -> one two three (no leading/trailing)
+  echo "one    two   three" | $MYBASENAME -i    # -> one two three
+  $MYBASENAME \$'one\\n\\n\\ntwo\\n\\nthree' \$'\\n'   # -> replaces runs of newlines by one
+  $MYBASENAME "a::::b" "::"                     # -> a::b (multi-character delimiter, even count)
 
-Options:
-  -h, --help           Show this help message
-  -v, --version        Show version information
-  
-  in case you want --help, --version or -- itself as an argument:
-  --                   End of options 
-          
-;°)
-  
+Notes:
+  - Empty tokens (consecutive delimiters) are removed, not preserved.
+    That is exactly what "collapse" means here.
+  - If the string consists only of delimiters, the output is empty
+    (exit 0) — and prints NOTHING, not even a newline on a terminal
+    (EMPTY RULE, template-wide since v1.2.1).
+  - Multi-character delimiters are supported. Runs are matched left to
+    right, non-overlapping; a leftover partial delimiter at the end of a
+    run stays glued to the next token:
+      "a:::::::b" (7 colons) with delimiter "::"  ->  a:::b
+      "a::::b"    (4 colons) with delimiter "::"  ->  a::b
+  - IMPORTANT: stdin is only read when -i/--stdin is given. Without -i,
+    the first argument is the source and any piped input is ignored
+    (not an error, by the usual argument convention):
+      echo "xxx" | $MYBASENAME "one two"    # -> collapses "one two", xxx is discarded
+  - NEWLINE POLICY (template-wide, since v1.2.0): a trailing newline is
+    printed only when stdout is a terminal (like grep/ls). Pipes,
+    command substitutions and files always receive raw data —
+    so "COLLAPSE ... | LEN -i" counts the collapsed text alone.
+  - EMPTY RULE (template-wide, since v1.2.1): an empty but legal result
+    prints NOTHING — not even the bare newline on a terminal.
+    Decoration only ever accompanies real data.
+  - -f reads the file and writes to stdout; the file is not modified.
+  - The file must exist and be readable.
+
 EOF
 }
 
-# check only voor verbose & debug first.
-verbose=""
-debug=""
-for arg in "$@"; do
-    [ "$arg" = "--" ] && break
-    [ "$arg" = "--verbose" ] && verbose=1
-    [ "$arg" = "--debug" ] && set -x
-done
-
-if [ -n "$verbose" ] ; then
-  echo
-  echo "$MYBASENAME"
-  echo
-  echo "All arguments one by one:"
-  abc=1
-  for arg in "$@"; do
-    echo "$abc : $arg"
-    ((abc ++))
-  done
-fi  
-
 COLLAPSE() {
-    
+
     local string="$1"
-    local delimiter="${2:- }"
+    local delimiter="$2"
     local result=""
-    local tokens=()
-    
+
     if [ -z "$string" ]; then
         return 0
     fi
- 
-    for (( abc=${#string}-1; abc>=1; abc-- )); do
-      
-      char1="${string:$abc:1}"
-      
-      if [ "$char1" = "$delimiter" ] ; then
-        
-        bcd=$(( abc-1 ))
-        char2="${string:$bcd:1}" 
-      
-        if [ "$char1" = "$char2" ] ; then
-        
-          # verwijder positie abc
-          voor="${string:0:$abc}"          # deel voor de positie
-          na="${string:$abc+1}"            # deel na de positie
-          string="${voor}${na}"
-          
+
+    local tokens=()
+
+    ! SPLIT "$string" "$delimiter" "tokens" && return 123
+
+    local first=1
+    local i
+    for (( i=1; i<=${#tokens[@]}; i++ )); do
+        ISNULL "${tokens[$i]}" && continue      # lege tokens (= dubbele delimiters) vallen weg
+        if [ "$first" -eq 0 ]; then
+            result+="$delimiter"
         fi
-        
-      fi
-      
+        result+="${tokens[$i]}"
+        first=0
     done
-    
-    # Alleen als er output was
-    if [ ! -z "$string" ] ; then
-      echo "$string"
+
+    # NB: resulthasdata is het EMPTY RULE-sein aan de main (NIET
+    # local!): de main decoreert alleen een newline bij data. Wordt
+    # in de main vóór de aanroep geleegd.
+    if ! ISNULL "$result" ; then
+        printf "%s" "$result"
+        resulthasdata=1               # EMPTY RULE-sein
     fi
-    
+    return 0
 }
 
-# MAIN 
-args=()
-
-#
-stdin_content=""
-# Check voor pipe input
-if IFS='' read -t 0.01 -r -n 1 eerste_karakter; then
-    # Er is daadwerkelijk data. Lees de rest, voeg de marker toe en knip 'm er weer af. (grab the newline)
-    rest=$(cat; echo "$stopper")
-    stdin_content="${eerste_karakter}${rest}"
-    # Verwijder marker + eventuele newline
-    stdin_content="${stdin_content%$stopper}"
-    stdin_content="${stdin_content%$'\n'}"
-    # we willen "" toch NIET vangen.
-    if [ -n "$stdin_content" ]; then
-      args+=("$stdin_content")
-    fi
- else
-   # pipe or file
-   # bacon (en anderen) openen een pipe intern. beiden (-p en -f ) reageren daarop. (f°ck bacon)
-   if [ -p /dev/stdin ] || [ -f /dev/stdin ] ; then
-     stdin_content=$(cat; echo "$stopper")
-     stdin_content="${stdin_content%$stopper}"
-     stdin_content="${stdin_content%$'\n'}"
-     # we willen "" toch NIET vangen.
-     if [ -n "$stdin_content" ]; then
-       args+=("$stdin_content")
-     fi
-   fi
-fi
-
-[ -n "$verbose" ] && echo
-endofoptions=""
-for arg in "$@"; do
-   
-    [ -n "$verbose" ] && echo "arg : $arg"
-    
-    case "$arg" in
-        
-        -h|--help)
-            
-            if [ -z "$endofoptions" ]; then
-              show_usage
-              exit 0
-            fi
-            args+=("$arg")
-            ;;
-        
-        -v|--version)
-            if [ -z "$endofoptions" ]; then
-              echo "$VERSION"
-              exit 0
-            fi
-            args+=("$arg")
-            ;;
-        
-        --verbose|--debug)
-        
-           if [ -n "$endofoptions" ]; then 
-             args+=("$arg") 
-           fi
-           
-           ;;
-        
-        --dryrun)
-            if [ -z "$endofoptions" ]; then
-              dryrun=1
-            else   
-              args+=("$arg")
-            fi
-            ;;
-            
-        --)
-            if [ -z "$endofoptions" ]; then
-              shift
-              endofoptions="1" 
-              endofoptionstoggle="1"
-            else
-              args+=("$arg")
-            fi
-            ;;
-                
-    #    -*)
-    #        # what about a megative number ?
-    #        if [ -z "$endofoptions" ]; then
-    #          args+=("$arg")
-    #        else
-    #          echo "$MYBASENAME: Unknown option $arg" >&2
-    #          exit 123
-    #        fi
-    #        ;;
-          
-        *) 
-            args+=("$arg")
-            ;;
-    esac
-    
-done
-
-if [ "${#args[@]}" -gt 2 ]; then
-    echo "$MYBASENAME: Too many arguments" >&2
-    # show_usage
+# --- Stap 1: laat getopt de argumenten normaliseren ---
+PARSED=$(getopt -o hvif: -l help,version,stdin,verbose,file: -n "$MYBASENAME" -- "$@")
+retval="$?"
+if ! OK "$retval" ; then
+    # getopt heeft de foutmelding al op stderr gezet
+    echo "Try '$MYBASENAME --help' for more information." >&2
     exit 123
 fi
 
-COLLAPSE "${args[@]}"
-exit $?
+# --- Stap 2: zet de genormaliseerde argumenten terug in $1, $2, ... ---
+eval set -- "$PARSED"
+
+# --- Stap 3: verwerk opties ---
+while true; do
+    case "$1" in
+        -h|--help)
+            HELP
+            exit 0
+            ;;
+        -v|--version)
+            echo "$MYBASENAME $VERSION"
+            exit 0
+            ;;
+        --verbose)
+          verbose="1"
+          shift
+            ;;
+
+        -i|--stdin)
+            stdin="1"
+            shift
+            ;;
+
+        -f|--file)
+            filename="$2"
+            ! FILEEXISTS "$filename"  && {
+                echo "$MYBASENAME: $filename does not exist." >&2
+                exit 123
+              }
+           [ ! -r "$filename" ] && {
+                echo "$MYBASENAME: cannot read file: $filename" >&2
+                exit 123
+              }
+            shift 2
+            ;;
+
+        --)
+            shift
+            break
+            ;;
+        *)
+            echo "$MYBASENAME: internal error while parsing arguments" >&2
+            exit 123
+            ;;
+    esac
+done
+
+if ! ISNULL "$stdin" && ! ISNULL "$filename" ; then
+    echo "$MYBASENAME: cannot use both -i/--stdin and -f/--file" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+fi
+
+source=""
+havesource=""
+if ! ISNULL "$stdin" ; then
+  # Capture via de stopper-truc: trailing newline blijft behouden.
+  stopper=$'\x01__END__\x01'
+  source=$(cat; printf '%s' "$stopper")
+  source=${source%"$stopper"}
+  havesource=1
+else
+  if ! ISNULL "$filename" ; then
+     stopper=$'\x01__END__\x01'
+     source=$(cat -- "$filename"; printf '%s' "$stopper")
+     source=${source%"$stopper"}
+     havesource=1
+  fi
+fi
+
+[ -n "$verbose" ] && echo >&2
+[ -n "$verbose" ] && echo "\$# : $#" >&2
+[ -n "$verbose" ] && echo "havesource : $havesource" >&2
+
+if ! ISNULL "$havesource" ; then
+  # [<delimiter>]
+  if [ $# -gt 1 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  if [ $# = 1 ]; then
+    delimiter="$1"
+  else
+    delimiter=" "
+  fi
+else
+  # <string> [<delimiter>]
+  if [ $# -gt 2 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  if [ $# -lt 1 ]; then
+    echo "$MYBASENAME: need at least 1 argument (string)" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  source="$1"
+  if [ $# = 2 ]; then
+    delimiter="$2"
+  else
+    delimiter=" "
+  fi
+fi
+
+[ -n "$verbose" ] && {
+  echo >&2
+  echo "source : $source" >&2
+  echo "delimiter : =>$delimiter<=" >&2
+}
+
+# EMPTY RULE-sein leeghalen vóór de aanroep
+resulthasdata=""
+
+COLLAPSE "$source" "$delimiter"
+# NB: $? (exit-status van de functie), NIET $! (PID van het laatste
+# achtergrondproces). Zie de LEFT NB over "numeric argument required".
+retval="$?"
+! OK "$retval" && exit "$retval"
+
+# NEWLINE POLICY + EMPTY RULE (template-breed): newline alléén wanneer
+# stdout een terminal is EN er daadwerkelijk data geprint is. Alleen-
+# delimiters en lege bronnen geven dus ook op de terminal niets.
+# NB: deze AND-lijst mag rustig "faal-exiten": er volgt nog een
+# expliciete exit 0 (de LEFT NB 2 geldt alleen voor de LAATSTE regel
+# van een FUNCTIE).
+[ -t 1 ] && [ -n "$resulthasdata" ] && echo
+exit 0

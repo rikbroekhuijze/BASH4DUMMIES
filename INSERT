@@ -1,200 +1,329 @@
 #!/bin/bash
 
-VERSION="0.20.18"
+# TEMPLATE-REGEL (besluit bij LEN): pin de locale bovenaan de tool.
+# C.UTF-8 zodat ${#string} en substring-expansies ALTIJD tekens tellen
+# en snijden, in elke omgeving — consistent met de hele familie.
+export LC_ALL=C.UTF-8
+
+# v1.0.1: NIEUWE NEGATIEVE SEMANTIEK (besluit van rik, Python/JS-stijl):
+#   -N = invoegen VÓÓR het N-de teken/token vanaf het einde.
+#   Daarmee is elk invoegpunt spiegelbaar: 5 ≡ -6 op "1234567890"
+#   (len 10: 0-based punt 4 = 10-6). De fossiel-telling telde SLOTS
+#   (-1 = append); die is vervangen. Append heet nu positief
+#   out-of-range (99 of len+1, geclamped) — zie de help.
+#   Tevens: position 0 -> 123 (1-based tellen begint bij 1, zie
+#   RIP's start-0-les); de fossiel liet 0 stilletjes als 1 doorglippen.
+# v1.0.0: eerste migratie van fossiel 0.21 (mal, SPLIT-naam, printf).
+
+VERSION="1.0.1"
 MYBASENAME=$(basename "$0")
 
-char1=$'\x01'
-char2=$'\x02'
-char3=$'\x03'
-stopper="${char1}${char2}${char3}${char2}${char1}"
-
-show_usage() {
-    cat << EOF
-
-Usage: $MYBASENAME <source> <string> <position> [<delimiter>]
-
-Inserts text at specified position.
-Without delimiter: operates on characters (position is character index)
-With delimiter: operates on tokens (position is token index)
-
-Parameters:
-  source      - The original string (can be passed via pipe)
-  position    - Where to insert:
-                 positive: insert before this position (1 = before first)
-                 negative: count from the end (-1 = after last)
-                 
-  string      - The text to insert
-  delimiter   - Optional: if given, operate on tokens instead of characters
-
-Examples:
-  $MYBASENAME "Hello world" "beautiful " 7          # -> Hello beautiful world
-  $MYBASENAME "Hello world" "beautiful "  -6        # -> Hello beautiful world
-  $MYBASENAME "one two three" "twopointfive" 3 " "  # -> one two twopointfive three
-  $MYBASENAME "one two three" "twopointfive" -2 " " # -> one two twopointfive three
-  $MYBASENAME "a,b,c" "X" 2 ','                     # -> a,X,b,c
-  echo "Hello world" | $MYBASENAME "beautiful " 7   # -> Hello beautiful world
-
-Options:
-  -h, --help           Show this help message
-  -v, --version        Show version information
-  
-  in case you want --help, --version or -- itself as an argument:
-  --                   End of options 
-          
-;°)
-  
-EOF
+OK() {
+    [ "$1" = "0" ] && return 0
+    return 1
 }
 
-# check only voor verbose & debug first.
-verbose=""
-debug=""
-for arg in "$@"; do
-    [ "$arg" = "--" ] && break
-    [ "$arg" = "--verbose" ] && verbose=1
-    [ "$arg" = "--debug" ] && set -x
-done
+FILEEXISTS()     { [[ -e "$1" ]]; }
 
-if [ -n "$verbose" ] ; then
-  echo
-  echo "$MYBASENAME"
-  echo
-  echo "All arguments one by one:"
-  abc=1
-  for arg in "$@"; do
-    echo "$abc : $arg"
-    ((abc ++))
-  done
-fi  
+ISNULL() {
+    # Check of variabele niet bestaat OF leeg is
+    [ -z "${1}" ]
+}
 
-MAPFILE() {
-    
-    # Gebruik:
-    # haystack="-1--test-3-"
-    # delimiter="--"
-    # MAPFILE "$haystack" "$delimiter" "fields" 
-    # for (( i=0; i<${#fields[@]}; i++ )); do
-    #     echo "$i : '${fields[$i]}'"
-    # done
-    
-    # Check of er een array naam is meegegeven
-    if [[ -z "$3" ]]; then
-        echo "MYBASENAME: $MYBASENAME in function ${0##*/}: No array name given." >&2
-        exit 123
-    fi
-    
+SPLIT() {
+
+    # Array-vuller (template-naam; in de fossiel heette hij MAPFILE).
+    # Vult output_array 1-based; LEEGE tokens worden bewaard.
+
     local string="$1"
     local delimiter="$2"
-    local -n output_array="$3"  # nameref naar array
-    
-    [ -n "$debug" ] && echo 
-    [ -n "$debug" ] && echo "function MAPFILE"
-    [ -n "$debug" ] && echo 
-    [ -n "$debug" ] && echo "string : $string"
-    [ -n "$debug" ] && echo "delimiter : =>$delimiter<="
-    [ -n "$debug" ] && echo "output_array : $output_array"
-    
+
+    if (( ${#delimiter} == 0 )); then
+      echo "$MYBASENAME: SPLIT: empty delimiter" >&2
+      return 123
+    fi
+
+    if ISNULL "$3"; then
+        echo "$MYBASENAME: SPLIT: no array name given" >&2
+        return 123
+    fi
+    local -n output_array="$3"
+
+    [ -n "$verbose" ] && echo >&2
+    [ -n "$verbose" ] && echo "function SPLIT" >&2
+    [ -n "$verbose" ] && echo >&2
+    [ -n "$verbose" ] && echo "string : $string" >&2
+    [ -n "$verbose" ] && echo "delimiter : =>$delimiter<=" >&2
+
     output_array=()
-    local current=""
-    local abc=0
     local dlen=${#delimiter}
     local slen=${#string}
-    local bcd=1  # start op index 1
-    
-    while [[ $abc -lt $slen ]]; do
-        # Check if we have delimiter at position i
+
+    local start=0
+    local abc=0
+    local idx=1
+
+    while (( abc < slen )); do
         if [[ "${string:$abc:$dlen}" == "$delimiter" ]]; then
-            output_array["$bcd"]="$current"
-            current=""
+            output_array["$idx"]="${string:$start:$((abc-start))}"
             ((abc += dlen))
-            ((bcd++))
+            ((idx++))
+            start=$abc
         else
-            current+="${string:$abc:1}"
             ((abc++))
         fi
     done
 
-    output_array["$bcd"]="$current"
-    ((bcd++))
-    
-    [ -n "$debug" ] && echo 
-    [ -n "$debug" ] && echo "aantal : ${#output_array[@]}" 
-    if [ -n "$debug" ] ; then
+    output_array["$idx"]="${string:$start}"
+    ((idx++))
+
+    [ -n "$verbose" ] && echo >&2
+    [ -n "$verbose" ] && echo "aantal : ${#output_array[@]}" >&2
+    if [ -n "$verbose" ] ; then
       for (( abc=1; abc<=${#output_array[@]}; abc++ )); do
-        echo "$abc : '${output_array[$abc]}'"
+        echo "$abc : '${output_array[$abc]}'" >&2
       done
     fi
-   
+}
+
+HELP() {
+    # NB: de heredoc is unquoted (variabelen $MYBASENAME moeten wel
+    # expanden), dus alle DOLLAR-tekens die LETTERLIJK in de help
+    # moeten staan zijn ge-escaped met backslash.
+    cat << EOF
+
+Usage:
+  $MYBASENAME <source> <string> <position> [<delimiter>]
+  echo <source> | $MYBASENAME -i <string> <position> [<delimiter>]
+  $MYBASENAME -f <file> <string> <position> [<delimiter>]
+
+Inserts <string> at the given position of <source>.
+
+TWO MODES:
+  Without <delimiter> : CHARACTER mode — <position> is a character
+                        index.
+  With    <delimiter> : TOKEN mode — <position> is a token index.
+
+Position semantics (Python/JS-style, since v1.0.1 — INSERT inserts
+BEFORE the addressed character/token):
+  positive N -> insert BEFORE the N-th character/token from the
+               START (1 = before the first).
+  negative N -> insert BEFORE the N-th character/token from the
+               END (-1 = before the last, -2 = before the one
+               before that, ...).
+  MIRROR RULE: both directions address the same insertion point:
+    on "1234567890" (len 10):  position 5 and position -6 insert
+    at the SAME point, because the 5th char from the left and the
+    6th char from the right are the same character ('5').
+    General: P and -(len-P+1) are the same point (character mode);
+    P and -(count-P+1) (token mode).
+  APPENDING (insert AFTER everything): there is no negative form
+    anymore — use an out-of-range positive (99 or len+1); it clamps
+    to after-the-last.
+  0          -> INVALID (exit 123): counting starts at 1.
+  out of range -> clamped to [before first, after last].
+
+Parameters:
+  source      - The original string. Can be given as the first
+                argument, via a pipe with option -i/--stdin, or from
+                a file with option -f/--file.
+  string      - The text to insert (may be empty: inserts nothing).
+  position    - Where to insert (see above; must be a non-zero
+                integer, exit 123 otherwise).
+  delimiter   - Optional: switches to TOKEN mode. May consist of
+                multiple characters. An empty delimiter ("") means
+                CHARACTER mode (the default).
+
+Output and exit codes:
+  Result          : the string with <string> inserted, exit 0
+  Empty source    : <string> alone, exit 0 (inserting into nothing)
+  Empty result    : no output, exit 0 (empty rule: silent) — only
+                    possible when source AND string are empty
+  Usage error     : error on stderr, exit 123 (non-integer or zero
+                    position)
+
+Options:
+  -h, --help         Show this help message
+  -v, --version      Show version information
+  --verbose          Show some verbose information (to stderr)
+  -i, --stdin        Take <source> from stdin.
+  -f, --file <file>  Take <source> from <file>.
+  --                 End of options: everything AFTER it is taken
+                     literally (no option processing).
+
+Argument conventions:
+  Without -i/-f :  <source> <string> <position> [<delimiter>]
+  With    -i    :  <string> <position> [<delimiter>]
+  With    -f    :  <string> <position> [<delimiter>]
+
+  -i and -f are mutually exclusive.
+
+IMPORTANT — negative positions start with a minus sign:
+  getopt treats every argument that starts with "-" as an option, so
+  a negative <position> (or a string/delimiter starting with "-")
+  must be protected by putting -- BEFORE the FIRST of them:
+
+  $MYBASENAME "1234567890" " " -- -6    # correct
+  $MYBASENAME "1234567890" " " -6       # ERROR: "-6" is parsed as an
+                                        # option!
+
+  Rule of thumb: place -- directly in front of the FIRST argument
+  that starts with a minus sign.
+
+Examples (character mode — MIRROR pairs marked):
+  $MYBASENAME "1234567890" " " 5       # -> 1234 567890
+  $MYBASENAME "1234567890" " " -- -6   # -> 1234 567890  (SAME point: 5 ≡ -6)
+  $MYBASENAME "Hello world" "beautiful " 7
+                                        # -> Hello beautiful world
+  $MYBASENAME "Hello world" "beautiful " -- -5
+                                        # -> Hello beautiful world (mirror of 7)
+  $MYBASENAME "Hello world" "X" 1       # -> XHello world (front)
+  $MYBASENAME "abc" "X" -- -1           # -> abXc (before LAST character)
+  $MYBASENAME "abc" "X" 99             # -> abcX (APPEND via clamp)
+
+Examples (token mode — delimiter switches the mode):
+  $MYBASENAME "one two three" "twopointfive" 3 " "
+                                        # -> one two twopointfive three
+  $MYBASENAME "one two three" "twopointfive" -- -1 " "
+                                        # -> one two twopointfive three
+                                        #    (mirror: 3 ≡ -1 on 3 tokens)
+  $MYBASENAME "a,b,c" "X" 2 ","         # -> a,X,b,c
+  $MYBASENAME "a,b,c" "X" -- -3 ","     # -> X,a,b,c (before FIRST token:
+                                        #    mirror of 1)
+  $MYBASENAME "a,b,c" "X" 99 ","        # -> a,b,c,X (APPEND after last
+                                        #    token via clamp)
+
+Examples (stdin and file):
+  echo "Hello world" | $MYBASENAME -i "beautiful " 7
+                                        # -> Hello beautiful world
+  $MYBASENAME -f file.txt "NEW" 1 \$'\\n'
+                                        # -> "NEW" inserted before line 1
+                                           (token mode, newline tokens!)
+
+Relationship to the family:
+  REPLACE substitutes BY LITERAL, RIP removes BY COORDINATE, MID
+  extracts BY COORDINATE — INSERT adds BY COORDINATE, with the token
+  mode sharing SPLIT/TOKEN's field engine. The mirror rule is the
+  same "two directions, one address" as TOKEN's field indexing and
+  INSTR's negative start.
+
+Notes:
+  - Positions are characters or tokens, never bytes (locale pinned:
+    C.UTF-8).
+  - The APPEND case: use an out-of-range positive position (99, or
+    len+1). It clamps to after-the-last. There is NO negative
+    append since v1.0.1 — -1 now means "before the last character/
+    token" (mirror symmetry outranks the append shortcut).
+  - Empty tokens are preserved in token mode: "a,,b" with delimiter
+    "," has tokens a, (empty), b — inserting before token 2 puts
+    the string between the two commas.
+  - The delimiter never disappears: reassembly is literal. Multi-
+    character delimiters survive round-trips.
+  - Empty source: <string> alone is the result (exit 0).
+  - An empty <string> inserts nothing: the source comes back.
+  - A trailing newline coming from stdin or a file is DATA: in token
+    mode with \$'\\n' it is the last (empty) token.
+  - NEWLINE POLICY (template-wide): a trailing newline is printed
+    only when stdout is a terminal (like grep/ls). Pipes, command
+    substitutions and files always receive raw data — so
+    "$MYBASENAME ... | LEN -i" counts the result alone.
+  - EMPTY RULE (template-wide): an empty-but-legal result prints
+    NOTHING — not even the bare newline on a terminal.
+  - -f reads the file and writes to stdout; the file is not modified.
+  - The file must exist and be readable.
+
+EOF
 }
 
 INSERT() {
-    
+
+    # Voeg <string> in op <position>; char-mode (geen delimiter) of
+    # token-mode (delimiter, via SPLIT). INSERT voegt IN vÓÓR het
+    # aangesproken teken/token — in BEIDE richtingen (spiegel).
+    #
+    # NB 1 (v1.0.1): NEGATIEVE SEMANTIEK = Python/JS-stijl.
+    #   char-mode:  -N -> 0-based invoegpunt len-N    (pos P -> P-1)
+    #   token-mode: -N -> vóór token count-N+1         (pos P -> P)
+    #   Spiegelregel: P ≡ -(len-P+1) resp. -(count-P+1).
+    #   Append = out-of-range positief (clamp), niet langer -1.
+    # NB 2: clamping is genade, geen fout — out-of-range schuift op
+    # tot de rand [vóór alles, ná alles].
+    # NB 3: lege haystack -> alleen <string> (inserten in niets).
+    # NB 4: position 0 -> 123 (1-based tellen begint bij 1; de
+    # fossiel liet 0 stilletjes als 1 doorglippen).
+    # NB 5: output via printf ZONDER newline; de terminal-newline is
+    # de verantwoordelijkheid van de main.
+    # NB 6: lege delimiter = CHAR MODE-sein, SPLIT wordt niet bereikt.
+
     local haystack="$1"
     local insert_string="$2"
     local position="$3"
     local delimiter="$4"
     local result=""
-    
-    [ -n "$debug" ] && echo
-    [ -n "$debug" ] && echo "haystack : $haystack"
-    [ -n "$debug" ] && echo "insert_string : $insert_string"
-    [ -n "$debug" ] && echo "position : $position"
-    [ -n "$debug" ] && echo "delimiter : =>$delimiter<="
-    
+
+    [ -n "$verbose" ] && echo "haystack : $haystack" >&2
+    [ -n "$verbose" ] && echo "insert_string : $insert_string" >&2
+    [ -n "$verbose" ] && echo "position : $position" >&2
+    [ -n "$verbose" ] && echo "delimiter : =>$delimiter<=" >&2
+
+    # Lege bron: de insert is alles (NB 3)
     if [ -z "$haystack" ]; then
-      if [ -n "$insert_string" ]; then
-        echo "$insert_string"
-      fi
-      return 0
+        if [ -n "$insert_string" ]; then
+            printf "%s" "$insert_string"
+            resulthasdata=1
+        fi
+        return 0
     fi
-    
-    # Validatie: positie moet een getal zijn
-    if [[ ! "$position" =~ ^-?[0-9]+$ ]]; then
-        echo "$MYBASENAME: position must be an integer" >&2
+
+    # Validatie: positie moet een niet-nul integer zijn (NB 4)
+    if [[ ! "$position" =~ ^-?[0-9]+$ ]] || [ "$position" -eq 0 ]; then
+        echo "$MYBASENAME: position must be a non-zero integer" >&2
         return 123
     fi
-    
+
     if [ -z "$delimiter" ]; then
-        
-        # CHARACTER MODE
+
+        # CHARACTER MODE (NB 6)
         local len=${#haystack}
-        
-        # Converteer negatieve positie
-        if [ "$position" -lt 0 ]; then
-            position=$((len + position + 1))  # -1 wordt laatste karakter
+
+        # Converteer naar 0-based invoegpunt (NB 1: spiegel-stijl)
+        if [ "$position" -gt 0 ]; then
+            position=$((position - 1))        # 1-based -> 0-based
         else
-          position=$((position - 1)) 
+            position=$((len + position))       # -N -> len-N
         fi
-        
-        # Zorg dat positie binnen bereik blijft
+
+        # Clamp op [0, len] (NB 2)
         [ "$position" -lt 0 ] && position=0
         [ "$position" -gt "$len" ] && position=$len
-        
-        # Bouw resultaat
+
+        [ -n "$verbose" ] && echo "char-mode: 0-based invoegpunt : $position" >&2
+
+        # Assemblage: linkerflank + insert + rechterflank
         result="${haystack:0:$position}${insert_string}${haystack:$position}"
-        
+
     else
         # TOKEN MODE
         local fields=()
-        
-        # mapfile -d "$delimiter" -O 1 -t fields <<< "$haystack""$stopper"
-        
-        # Split de string op delimiter
-        MAPFILE "$haystack" "$delimiter" "fields"
-        
-        # Converteer negatieve positie (voor fields)
+
+        ! SPLIT "$haystack" "$delimiter" "fields" && return 123
+
         local token_count=${#fields[@]}
-        
+
+        # Converteer negatieve positie (NB 1): -N -> vóór token count-N+1
         if [ "$position" -lt 0 ]; then
-            # 2 + -1 +1
-            position=$((token_count + position + 2))  # -1 = na laatste token
+            position=$((token_count + position + 1))
         fi
-        
-        # Zorg dat positie binnen bereik blijft
+
+        # Clamp op [1, token_count+1] (NB 2)
         [ "$position" -lt 1 ] && position=1
         [ "$position" -gt "$token_count" ] && position=$(( token_count + 1 ))
-        
-        # Bouw resultaat met fields
+
+        [ -n "$verbose" ] && echo "token-mode: insert vóór token $position van $token_count" >&2
+
+        # Assemblage met fields (delimiter-reconstructie is
+        # letterlijk, lege tokens blijven staan)
+        local i
         for ((i=1; i<=token_count; i++)); do
             if [ "$i" -eq "$position" ]; then
                 result+="$insert_string$delimiter"
@@ -204,126 +333,173 @@ INSERT() {
                 result+="$delimiter"
             fi
         done
-        
-        # Als positie na laatste token is (alleen bij position > token_count)
+
+        # Insert ná het laatste token (append via clamp)
         if [ "$position" -gt "$token_count" ]; then
             result="$haystack$delimiter$insert_string"
         fi
     fi
-    
-    [ -n "$result" ] && echo "$result"
-    
+
+    if ! ISNULL "$result" ; then
+        printf "%s" "$result"
+        resulthasdata=1               # EMPTY RULE-sein
+    else
+        [ -n "$verbose" ] && echo "resultaat leeg: stil (empty rule)." >&2
+    fi
+
+    return 0
+
 }
 
-# MAIN 
-args=()
-
-#
-stdin_content=""
-# Check voor pipe input
-if IFS='' read -t 0.01 -r -n 1 eerste_karakter; then
-    # Er is daadwerkelijk data. Lees de rest, voeg de marker toe en knip 'm er weer af. (grab the newline)
-    rest=$(cat; echo "$stopper")
-    stdin_content="${eerste_karakter}${rest}"
-    # Verwijder marker + eventuele newline
-    stdin_content="${stdin_content%$stopper}"
-    stdin_content="${stdin_content%$'\n'}"
-    # we willen "" toch NIET vangen.
-    if [ -n "$stdin_content" ]; then
-      args+=("$stdin_content")
-    fi
- else
-   # pipe or file
-   # bacon (en anderen) openen een pipe intern. beiden (-p en -f ) reageren daarop. (f°ck bacon)
-   if [ -p /dev/stdin ] || [ -f /dev/stdin ] ; then
-     stdin_content=$(cat; echo "$stopper")
-     stdin_content="${stdin_content%$stopper}"
-     stdin_content="${stdin_content%$'\n'}"
-     # we willen "" toch NIET vangen.
-     if [ -n "$stdin_content" ]; then
-       args+=("$stdin_content")
-     fi
-   fi
+# --- Stap 1: laat getopt de argumenten normaliseren ---
+PARSED=$(getopt -o hvif: -l help,version,stdin,verbose,file: -n "$MYBASENAME" -- "$@")
+retval="$?"
+if ! OK "$retval" ; then
+    # getopt heeft de foutmelding al op stderr gezet
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
 fi
 
-[ -n "$verbose" ] && echo
-endofoptions=""
-for arg in "$@"; do
-   
-    [ -n "$verbose" ] && echo "arg : $arg"
-    
-    case "$arg" in
-        
+# --- Stap 2: zet de genormaliseerde argumenten terug in $1, $2, ... ---
+eval set -- "$PARSED"
+
+# --- Stap 3: verwerk opties ---
+while true; do
+    case "$1" in
         -h|--help)
-            
-            if [ -z "$endofoptions" ]; then
-              show_usage
-              exit 0
-            fi
-            args+=("$arg")
+            HELP
+            exit 0
             ;;
-        
         -v|--version)
-            if [ -z "$endofoptions" ]; then
-              echo "$VERSION"
-              exit 0
-            fi
-            args+=("$arg")
+            echo "$MYBASENAME $VERSION"
+            exit 0
             ;;
-        
-        --verbose|--debug)
-        
-           if [ -n "$endofoptions" ]; then 
-             args+=("$arg") 
-           fi
-           
-           ;;
-        
-        --dryrun)
-            if [ -z "$endofoptions" ]; then
-              dryrun=1
-            else   
-              args+=("$arg")
-            fi
+        --verbose)
+          verbose="1"
+          shift
             ;;
-            
+
+        -i|--stdin)
+            stdin="1"
+            shift
+            ;;
+
+        -f|--file)
+            filename="$2"
+            ! FILEEXISTS "$filename"  && {
+                echo "$MYBASENAME: $filename does not exist." >&2
+                exit 123
+              }
+           [ ! -r "$filename" ] && {
+                echo "$MYBASENAME: cannot read file: $filename" >&2
+                exit 123
+              }
+            shift 2
+            ;;
+
         --)
-            if [ -z "$endofoptions" ]; then
-              shift
-              endofoptions="1" 
-              endofoptionstoggle="1"
-            else
-              args+=("$arg")
-            fi
+            shift
+            break
             ;;
-                
-    #    -*)
-    #        # what about a megative number ?
-    #        if [ -z "$endofoptions" ]; then
-    #          args+=("$arg")
-    #        else
-    #          echo "$MYBASENAME: Unknown option $arg" >&2
-    #          exit 123
-    #        fi
-    #        ;;
-          
-        *) 
-            args+=("$arg")
+        *)
+            echo "$MYBASENAME: internal error while parsing arguments" >&2
+            exit 123
             ;;
     esac
-    
 done
 
-# Valideer aantal argumenten
-if [ "${#args[@]}" -lt 3 ]; then
-    echo "$MYBASENAME: Need source, string and position to insert" >&2
+if ! ISNULL "$stdin" && ! ISNULL "$filename" ; then
+    echo "$MYBASENAME: cannot use both -i/--stdin and -f/--file" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
     exit 123
 fi
 
-if [ "${#args[@]}" -gt 4 ]; then
-    echo "$MYBASENAME: Too many arguments" >&2
-    exit 123
+source=""
+havesource=""
+if ! ISNULL "$stdin" ; then
+  # Capture via de stopper-truc: trailing newline blijft behouden (DATA).
+  stopper=$'\x01__END__\x01'
+  source=$(cat; printf '%s' "$stopper")
+  source=${source%"$stopper"}
+  havesource=1
+else
+  if ! ISNULL "$filename" ; then
+     stopper=$'\x01__END__\x01'
+     source=$(cat -- "$filename"; printf '%s' "$stopper")
+     source=${source%"$stopper"}
+     havesource=1
+  fi
 fi
 
-INSERT "${args[@]}"
-exit $?
+[ -n "$verbose" ] && echo >&2
+[ -n "$verbose" ] && echo "\$# : $#" >&2
+[ -n "$verbose" ] && echo "havesource : $havesource" >&2
+
+if ! ISNULL "$havesource" ; then
+  # <string> <position> [<delimiter>]
+  if [ $# -gt 3 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  if [ $# -lt 2 ]; then
+    echo "$MYBASENAME: need at least 2 arguments (string, position)" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  insert_string="$1"
+  position="$2"
+  if [ $# = 3 ]; then
+    delimiter="$3"
+  else
+    delimiter=""
+  fi
+else
+  # <source> <string> <position> [<delimiter>]
+  if [ $# -gt 4 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  if [ $# -lt 3 ]; then
+    echo "$MYBASENAME: need at least 3 arguments (source, string, position)" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  source="$1"
+  insert_string="$2"
+  position="$3"
+  if [ $# = 4 ]; then
+    delimiter="$4"
+  else
+    delimiter=""
+  fi
+fi
+
+[ -n "$verbose" ] && {
+  echo >&2
+  echo "source : $source" >&2
+  echo "insert_string : $insert_string" >&2
+  echo "position : $position" >&2
+  echo "delimiter : =>$delimiter<=" >&2
+}
+
+# EMPTY RULE-sein leeghalen vóór de aanroep
+resulthasdata=""
+
+INSERT "$source" "$insert_string" "$position" "$delimiter"
+# NB: $? (exit-status van de functie), NIET $! (PID van het laatste
+# achtergrondproces). Een $! hier geeft "numeric argument required"
+# bij het afsluitende exit en maakt elke exit-code 2 (zie de LEFT NB).
+retval="$?"
+
+# retval 123 enz. = echte fout: niets extra's, direct doorgooien.
+! OK "$retval" && exit "$retval"
+
+# NEWLINE POLICY + EMPTY RULE (template-breed): newline alléén wanneer
+# stdout een terminal is EN er daadwerkelijk data geprint is.
+# NB: deze AND-lijst mag rustig "faal-exiten": er volgt nog een
+# expliciete exit 0 (de LEFT NB 2 geldt alleen voor de LAATSTE regel
+# van een FUNCTIE).
+[ -t 1 ] && [ -n "$resulthasdata" ] && echo
+exit 0

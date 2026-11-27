@@ -1,0 +1,434 @@
+#!/bin/bash
+
+# TEMPLATE-REGEL (besluit bij LEN): pin de locale bovenaan de tool.
+# C.UTF-8 zodat ${#string} en substring-expansies ALTIJD tekens tellen
+# en snijden, in elke omgeving — consistent met de hele familie.
+export LC_ALL=C.UTF-8
+
+VERSION="1.0.0"
+MYBASENAME=$(basename "$0")
+
+OK()     {
+  # (heette vroeger SUCCESS; hernoemd naar de template-naam)
+  [ "$1" = "0" ] && return 0
+  return 1
+}
+
+FILEEXISTS()     { [[ -e "$1" ]]; }
+
+# ISINT is wat complexer in POSIX:
+ISINT() {
+    case "${1#-}" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+ISNULL() {
+    # Check of variabele niet bestaat OF leeg is
+    [ -z "${1}" ]
+}
+
+SPLIT() {
+
+    # (heette vroeger MAPFILE; de template-naam is SPLIT)
+    #
+    # Gebruik:
+    # SPLIT "$haystack" "$delimiter" "fields"
+    # for (( pos=1; pos<=${#fields[@]}; pos++ )); do
+    #     echo "$pos : '${fields[$pos]}'"
+    # done
+
+    local string="$1"
+    local delimiter="$2"
+
+    if (( ${#delimiter} == 0 )); then
+      echo "$MYBASENAME: SPLIT: empty delimiter" >&2
+      return 123
+    fi
+
+    if ISNULL "$3"; then
+        echo "$MYBASENAME: SPLIT: no array name given" >&2
+        return 123
+    fi
+    local -n output_array="$3"
+
+    [ -n "$verbose" ] && echo >&2
+    [ -n "$verbose" ] && echo "function SPLIT" >&2
+    [ -n "$verbose" ] && echo >&2
+    [ -n "$verbose" ] && echo "string : $string" >&2
+    [ -n "$verbose" ] && echo "delimiter : =>$delimiter<=" >&2
+    [ -n "$verbose" ] && echo "output_array : $output_array" >&2
+
+    output_array=()
+    local dlen=${#delimiter}   # dlen > 0, gegarandeerd door de guard hierboven
+    local slen=${#string}
+
+    local start=0
+    local abc=0
+    local bcd=1
+
+    while (( abc < slen )); do
+        if [[ "${string:$abc:$dlen}" == "$delimiter" ]]; then
+            output_array["$bcd"]="${string:$start:$((abc-start))}"   # één keer knippen
+            ((abc += dlen))
+            ((bcd++))
+            start=$abc
+        else
+            ((abc++))                                                # alleen ophogen
+        fi
+    done
+
+    output_array["$bcd"]="${string:$start}"                          # laatste token
+
+    ((bcd++))
+
+    [ -n "$verbose" ] && echo >&2
+    [ -n "$verbose" ] && echo "aantal : ${#output_array[@]}" >&2
+    if [ -n "$verbose" ] ; then
+      for (( abc=1; abc<=${#output_array[@]}; abc++ )); do
+        echo "$abc : '${output_array[$abc]}'" >&2
+      done
+    fi
+}
+
+HELP() {
+    cat << EOF
+
+Usage:
+  $MYBASENAME <source> <newtoken> <position> [<delimiter>]
+  echo <source> | $MYBASENAME -i <newtoken> <position> [<delimiter>]
+  $MYBASENAME -f <file> <newtoken> <position> [<delimiter>]
+
+Replaces a token at specified position.
+With delimiter : operates on tokens
+With delimiter set to "" : operates on characters
+Without delimiter : delimiter defaults to " "
+
+Parameters:
+  source      - The original string. Can be given as the first argument,
+                via a pipe with option -i/--stdin, or from a file with
+                option -f/--file.
+  newtoken    - The new token/text to insert
+  position    - Which token/character to replace (1 = first)
+  delimiter   - Optional: if given or omitted, operate on tokens instead of characters
+
+Options:
+  -h, --help         Show this help message
+  -v, --version      Show version information
+  --verbose          Show some verbose information
+  -i, --stdin        Take <source> from stdin.
+  -f, --file <file>  Take <source> from file.
+  --                 End of options
+
+Argument conventions:
+  Without -i/-f :  <source> <newtoken> <position> [<delimiter>]
+  With    -i    :  <newtoken> <position> [<delimiter>]   (source comes from stdin)
+  With    -f    :  <newtoken> <position> [<delimiter>]   (source comes from file)
+
+  -i and -f are mutually exclusive.
+
+Examples (token mode, default delimiter = space):
+  $MYBASENAME "one two three" "2" 2 " "        # -> one 2 three
+  $MYBASENAME "Hello world" "Hi" 1             # -> Hi world
+  $MYBASENAME "Hello world" "Hi" 1 ""          # -> Hiello world (character mode)
+  echo "a,b,c" | $MYBASENAME -i "x" 2 ","      # -> a,x,c
+
+Examples (newline as delimiter):
+  # Replace the 2nd line of a multi-line string
+  printf 'line1\nline2\nline3\n' | $MYBASENAME -i "NEW" 2 \$'\\n'
+  # -> line1
+  #    NEW
+  #    line3
+
+  # Replace the last line (position = number of lines)
+  printf 'a\nb\nc\n' | $MYBASENAME -i "Z" 3 \$'\\n'
+  # -> a
+  #    b
+  #    Z
+
+  # Insert at an empty line (position points to the empty token)
+  printf 'a\n\nb\n' | $MYBASENAME -i "X" 2 \$'\\n'
+  # -> a
+  #    X
+  #    b
+
+  # Multi-line source passed as a single argument (no -i)
+  $MYBASENAME \$'a\\nb\\nc' "X" 2 \$'\\n'
+  # -> a
+  #    X
+  #    c
+
+  # Newline as delimiter, no trailing newline in input
+  printf 'a\nb\nc' | $MYBASENAME -i "X" 2 \$'\\n'
+  # -> a
+  #    X
+  #    c        (no trailing newline)
+
+Examples (file mode):
+  # Replace the 2nd line of a file (output to stdout, file unchanged)
+  $MYBASENAME -f input.txt "NEW" 2 \$'\\n'
+  # -> line1
+  #    NEW
+  #    line3
+
+  # Replace the 2nd word of a file
+  $MYBASENAME -f input.txt "X" 2
+  # (default delimiter = space)
+
+Examples (character mode):
+  $MYBASENAME "Hello" "X" 1 ""                 # -> Xello
+  $MYBASENAME "Hello" "X" 5 ""                 # -> HellX
+  $MYBASENAME "Hello" "XY" 3 ""                # -> HeXYlo
+
+Notes:
+  - NEWLINE POLICY (template-wide, since v0.12): a trailing newline is
+    printed only when stdout is a terminal (like grep/ls). Pipes,
+    command substitutions and files always receive raw data —
+    so "CHANGE ... | LEN -i" counts the changed text alone.
+  - EMPTY RULE (template-wide, since v0.13): an empty but legal result
+    (empty source, full delete of a single token) prints NOTHING —
+    not even the bare newline on a terminal. Decoration only ever
+    accompanies real data.
+  - -i and -f are mutually exclusive.
+  - -f reads the file and writes to stdout; the file is not modified.
+  - The file must exist and be readable.
+  - Multi-character delimiters are supported (e.g. "::", "--", \$'\\n').
+  - The delimiter is matched literally, left to right, non-overlapping.
+  - Position is 1-based. If position exceeds the number of tokens,
+    the source is returned unchanged.
+  - Empty tokens are preserved (e.g. empty lines in newline mode).
+
+EOF
+}
+
+SUBST() {
+    local source="$1"
+    local newtoken="$2"
+    local position="$3"
+    local delimiter="$4"
+    local result=""
+
+    if [ -z "$source" ]; then
+        return 0
+    fi
+
+    if ! ISINT  "$position" || [ "$position" -lt 1 ]; then
+        echo "ERROR: position must be a positive integer" >&2
+        return 123
+    fi
+
+    # NB: alle output via printf ZONDER newline (nooit echo!): de
+    # newline-decoratie is de verantwoordelijkheid van de main.
+    # echo in de functie veroorzaakte de bekende dubbele-newline-klasse
+    # (zie INSTR 1.0.1) en levert onder de newline-policy zelfs in
+    # pijp-modus een spook-newline.
+    # NB: resulthasdata is het EMPTY RULE-sein aan de main (NIET
+    # local!): de main decoreert alleen een newline bij data. Wordt
+    # in de main vóór de aanroep geleegd.
+
+    if [ -z "$delimiter" ]; then
+        # CHARACTER MODE
+        [ -n "$verbose" ] && echo >&2
+        [ -n "$verbose" ] && echo "CHARACTER MODE" >&2
+
+        local len=${#source}
+        local pos_0=$((position - 1))
+
+        if [ "$pos_0" -ge "$len" ]; then
+            printf "%s" "$source"
+            resulthasdata=1               # EMPTY RULE-sein
+            return 0
+        fi
+
+        result="${source:0:$pos_0}${newtoken}${source:$((pos_0+1))}"
+    else
+        # TOKEN MODE
+        [ -n "$verbose" ] && echo >&2
+        [ -n "$verbose" ] && echo "TOKEN MODE" >&2
+
+        local tokens=()
+
+        ! SPLIT "$source" "$delimiter" "tokens" && return 123
+
+        if [ "$position" -gt "${#tokens[@]}" ]; then
+            printf "%s" "$source"
+            resulthasdata=1               # EMPTY RULE-sein
+            return 0
+        fi
+
+        for ((i=1; i<=${#tokens[@]}; i++)); do
+            if [ "$i" -eq "$position" ]; then
+                result+="$newtoken"
+            else
+                result+="${tokens[$i]}"
+            fi
+            if [ "$i" -lt "${#tokens[@]}" ]; then
+                result+="$delimiter"
+            fi
+        done
+    fi
+
+    if ! ISNULL "$result" ; then
+        printf "%s" "$result"
+        resulthasdata=1               # EMPTY RULE-sein
+    fi
+
+}
+
+# --- Stap 1: laat getopt de argumenten normaliseren ---
+PARSED=$(getopt -o hvif: -l help,version,stdin,verbose,file: -n "$MYBASENAME" -- "$@")
+retval="$?"
+if ! OK "$retval" ; then
+    # getopt heeft de foutmelding al op stderr gezet
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+fi
+
+# --- Stap 2: zet de genormaliseerde argumenten terug in $1, $2, ... ---
+eval set -- "$PARSED"
+
+# --- Stap 3: verwerk opties ---
+while true; do
+    case "$1" in
+        -h|--help)
+            HELP
+            exit 0
+            ;;
+        -v|--version)
+            echo "$MYBASENAME $VERSION"
+            exit 0
+            ;;
+        --verbose)
+          verbose="1"
+          shift
+            ;;
+
+        -i|--stdin)
+            stdin="1"
+            shift
+            ;;
+
+        -f|--file)
+            filename="$2"
+            ! FILEEXISTS "$filename"  && {
+                echo "$MYBASENAME: $filename does not exist." >&2
+                exit 123
+              }
+           [ ! -r "$filename" ] && {
+                echo "$MYBASENAME: cannot read file: $filename" >&2
+                exit 123
+              }
+            shift 2
+            ;;
+
+        --)
+            shift
+            break
+            ;;
+        *)
+            echo "$MYBASENAME: internal error while parsing arguments" >&2
+            exit 123
+            ;;
+    esac
+done
+
+if ! ISNULL "$stdin" && ! ISNULL "$filename" ; then
+    echo "$MYBASENAME: cannot use both -i/--stdin and -f/--file" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+fi
+
+source=""
+havesource=""
+if ! ISNULL "$stdin" ; then
+  # Capture via de stopper-truc: trailing newline blijft behouden.
+  stopper=$'\x01__END__\x01'
+  source=$(cat; printf '%s' "$stopper")
+  source=${source%"$stopper"}
+  havesource=1
+else
+  if ! ISNULL "$filename" ; then
+     stopper=$'\x01__END__\x01'
+     source=$(cat -- "$filename"; printf '%s' "$stopper")
+     source=${source%"$stopper"}
+     havesource=1
+  fi
+fi
+
+! ISNULL "$verbose" && echo >&2
+! ISNULL "$verbose" && echo "\$# : $#" >&2
+! ISNULL "$verbose" && echo "havesource : $havesource" >&2
+
+if  ! ISNULL "$havesource" ; then
+  ! ISNULL "$verbose" && echo "line : $LINENO"
+  #  <newtoken> <position> [<delimiter>]
+  if [ $# -gt 3 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+
+  if [ $# -lt 2 ]; then
+  echo "$MYBASENAME: need at least 2 arguments (newtoken, position)" >&2
+  exit 123
+  fi
+
+  if [ $# = 2 ]; then
+    delimiter=" "
+  else
+    delimiter="$3"
+  fi
+  newtoken="$1"
+  position="$2"
+else
+
+  ! ISNULL "$verbose" && echo "line : $LINENO"
+
+    # <source> <newtoken> <position> [<delimiter>]
+     if [ $# -gt 4 ]; then
+       echo "$MYBASENAME: too many arguments" >&2
+       echo "Try '$MYBASENAME --help' for more information." >&2
+       exit 123
+     fi
+     if [ $# -lt 3 ]; then
+       echo "$MYBASENAME: need at least 3 arguments (source, newtoken, position)" >&2
+       exit 123
+   fi
+     if [ "$#" = "3" ]; then
+       delimiter=" "
+     else
+       delimiter="$4"
+     fi
+     source="$1"
+     newtoken="$2"
+     position="$3"
+
+fi
+
+! ISNULL "$verbose" && {
+  echo >&2
+  echo "source : $source" >&2
+  echo "newtoken : $newtoken" >&2
+  echo "position : $position" >&2
+  echo "delimiter : $delimiter" >&2
+}
+
+# EMPTY RULE-sein leeghalen vóór de aanroep
+resulthasdata=""
+
+SUBST "$source" "$newtoken" "$position" "$delimiter"
+# NB: $? (exit-status van de functie), NIET $! (PID van het laatste
+# achtergrondproces). Een $! hier geeft "numeric argument required"
+# bij het afsluitende exit en maakt elke exit-code 2 (zie de LEFT NB).
+retval="$?"
+! OK "$retval" && exit "$retval"
+
+# NEWLINE POLICY + EMPTY RULE (template-breed): newline alléén wanneer
+# stdout een terminal is EN er daadwerkelijk data geprint is. Een lege
+# bron of een volledige delete geeft dus ook op de terminal niets.
+# NB: deze AND-lijst mag rustig "faal-exiten": er volgt nog een
+# expliciete exit 0 (de LEFT NB 2 geldt alleen voor de LAATSTE regel
+# van een FUNCTIE).
+[ -t 1 ] && [ -n "$resulthasdata" ] && echo
+exit 0

@@ -1,272 +1,287 @@
 #!/bin/bash
 
-VERSION="0.20.19"
+VERSION="1.0.4"
 MYBASENAME=$(basename "$0")
 
-char1=$'\x01'
-char2=$'\x02'
-char3=$'\x03'
-stopper="${char1}${char2}${char3}${char2}${char1}"
+# TEMPLATE-REGEL (besluit bij LEN): pin de locale bovenaan de tool.
+# C.UTF-8 zodat ${#string} en substring-expansies ALTIJD tekens tellen
+# en snijden, in elke omgeving — consistent met de hele familie.
+# De -b optie rekent daaronder expliciet in C-locale (zie LEN-functie),
+# dus de pin staat die niet in de weg.
+export LC_ALL=C.UTF-8
 
-show_usage() {
+OK() {
+    [ "$1" = "0" ] && return 0
+    return 1
+}
+
+FILEEXISTS()     { [[ -e "$1" ]]; }
+
+ISNULL() {
+    # Check of variabele niet bestaat OF leeg is
+    [ -z "${1}" ]
+}
+
+HELP() {
+    # NB: de heredoc is unquoted (variabelen $MYBASENAME moeten wel
+    # expanden), dus alle DOLLAR-tekens die LETTERLIJK in de help
+    # moeten staan zijn ge-escaped met backslash: \$( \$_ \$
+    # Anders probeert bash de voorbeelden wérkelijk uit te voeren
+    # terwijl de help geprint wordt (fout: "command not found").
     cat << EOF
 
-Usage: $MYBASENAME <text> [<delimiter>]
+Usage:
+  $MYBASENAME [--bytes|-b] <string>
+  echo <string> | $MYBASENAME [-b] -i
+  $MYBASENAME [-b] -f <file>
 
-Returns length of string (characters) or number of tokens.
+Prints the number of characters in the string.
+With --bytes/-b: prints the number of BYTES instead.
 
 Parameters:
-  text        - The string to measure (can be passed via pipe)
-  delimiter   - Optional: if given, returns number of tokens
+  string      - The source string. Can be given as the first argument,
+                via a pipe with option -i/--stdin, or from a file with
+                option -f/--file.
 
-Examples:
-  $MYBASENAME "Hello world"                          # -> 11
-  $MYBASENAME "one two three" " "                    # -> 3
-  echo "a,b,c" | $MYBASENAME ","                     # -> 3
-  echo "a,b,,c" | $MYBASENAME ","                    # -> 4
-  echo "a,b,c" | COLLAPSE ',' | $MYBASENAME ","      # -> 3
+Output and exit codes:
+  Always the count on stdout, exit 0.
+  (An empty string gives 0, exit 0 — there is no failure case except
+  usage errors, which exit 123.)
 
 Options:
-  -h, --help           Show this help message
-  -v, --version        Show version information
-  
-  in case you want --help, --version or -- itself as an argument:
-  --                   End of options 
-          
-;°)
-  
+  -h, --help         Show this help message
+  -v, --version      Show version information
+  --verbose          Show some verbose information (to stderr)
+  -b, --bytes        Count BYTES instead of characters. In UTF-8 a
+                     non-ASCII character is 2 or more bytes:
+                     "100 €" is 5 characters but 7 bytes.
+  -i, --stdin        Take <string> from stdin.
+  -f, --file <file>  Take <string> from <file>.
+  --                 End of options: everything AFTER it is taken
+                     literally (no option processing).
+
+Argument conventions:
+  Without -i/-f :  [--bytes|-b] <string>
+  With    -i    :  [--bytes|-b]   (string comes from stdin)
+  With    -f    :  [--bytes|-b]   (string comes from file)
+
+  -i and -f are mutually exclusive.
+
+Examples:
+  $MYBASENAME "Hello world"          # -> 11
+  $MYBASENAME ""                     # -> 0
+  $MYBASENAME "a b"                  # -> 3  (the space counts)
+  $MYBASENAME \$'a\nb'               # -> 3  (the newline counts)
+  $MYBASENAME "100 €"                # -> 5  (5 characters; the € is 1
+                                     #    character, 3 bytes in UTF-8)
+  $MYBASENAME -b "100 €"             # -> 7  (3 x 1 byte + space +
+                                     #    € = 3 bytes)
+  echo "Hello world" | $MYBASENAME -i   # -> 12  (the trailing newline
+                                        #    counts too: 11 + 1)
+  $MYBASENAME -f file.txt            # -> number of chars in file
+
+Notes:
+  - DEFAULT: characters. The locale is pinned inside the tool
+    (LC_ALL=C.UTF-8), so the answer is deterministic no matter who
+    calls LEN (shell, cron, script): always characters, consistent
+    with LEFT/MID/BETWEEN, whose substrings are also char-based.
+  - --bytes/-b counts raw BYTES (measured in the C locale, immune to
+    the environment). Useful for size limits, offsets into raw data,
+    and cross-checking with od/wc -c.
+  - Whitespace counts: spaces and newlines in the source are ordinary
+    characters (and bytes).
+  - A trailing newline coming from stdin or a file is DATA and counts:
+    "Hello<newline>" is 6 characters (and 6 bytes), not 5. That is why
+    the stdin example above gives 12, not 11.
+  - LEN always succeeds: there is no "not found". Compare INSTR,
+    where "not found" is output 0 with exit 1 — here 0 is simply the
+    length of the empty string, exit 0.
+  - Capturing for arithmetic: n=\$($MYBASENAME ...) strips the (optional
+    cli) newline automatically, so [ "\$n" -gt 3 ] works safely.
+    (Command substitution strips trailing newlines.)
+  - NEWLINE POLICY (template-wide): a trailing newline is printed only
+    when stdout is a terminal (like grep/ls). Pipes, command
+    substitutions and files always receive raw data —
+    so "LEN ... | LEN -i" counts the number alone.
+  - EMPTY RULE (template-wide, v1.0.4): LEN never has empty output
+    (always a number), so the EMPTY RULE is vacuous here — but the
+    uniform slot is kept for the family: decoration only ever
+    accompanies real data.
+  - -f reads the file and writes to stdout; the file is not modified.
+  - The file must exist and be readable.
+
 EOF
 }
 
-# check only voor verbose & debug first.
-verbose=""
-debug=""
-for arg in "$@"; do
-    [ "$arg" = "--" ] && break
-    [ "$arg" = "--verbose" ] && verbose=1
-    [ "$arg" = "--debug" ] && set -x
-done
-
-if [ -n "$verbose" ] ; then
-  echo
-  echo "$MYBASENAME"
-  echo
-  echo "All arguments one by one:"
-  abc=1
-  for arg in "$@"; do
-    echo "$abc : $arg"
-    ((abc ++))
-  done
-fi  
-
-MAPFILE() {
-    
-    # Gebruik:
-    # haystack="-1--test-3-"
-    # delimiter="--"
-    # MAPFILE "$haystack" "$delimiter" "fields" 
-    # for (( i=0; i<${#fields[@]}; i++ )); do
-    #     echo "$i : '${fields[$i]}'"
-    # done
-    
-    # Check of er een array naam is meegegeven
-    if [[ -z "$3" ]]; then
-        echo "MYBASENAME: ERROR in function ${0##*/}: No array name given." >&2
-        exit 123
-    fi
-    
-    local string="$1"
-    local delimiter="$2"
-    local -n output_array="$3"  # nameref naar array
-    
-    [ -n "$debug" ] && echo 
-    [ -n "$debug" ] && echo "function MAPFILE"
-    [ -n "$debug" ] && echo 
-    [ -n "$debug" ] && echo "string : $string"
-    [ -n "$debug" ] && echo "delimiter : =>$delimiter<="
-    [ -n "$debug" ] && echo "output_array : $output_array"
-    
-    output_array=()
-    local current=""
-    local abc=0
-    local dlen=${#delimiter}
-    local slen=${#string}
-    local bcd=1  # start op index 1
-    
-    while [[ $abc -lt $slen ]]; do
-        # Check if we have delimiter at position i
-        if [[ "${string:$abc:$dlen}" == "$delimiter" ]]; then
-            output_array["$bcd"]="$current"
-            current=""
-            ((abc += dlen))
-            ((bcd++))
-        else
-            current+="${string:$abc:1}"
-            ((abc++))
-        fi
-    done
-
-    output_array["$bcd"]="$current"
-    ((bcd++))
-    
-    [ -n "$debug" ] && echo 
-    [ -n "$debug" ] && echo "aantal : ${#output_array[@]}" 
-    if [ -n "$debug" ] ; then
-      for (( abc=1; abc<=${#output_array[@]}; abc++ )); do
-        echo "$abc : '${output_array[$abc]}'"
-      done
-    fi
-   
-}
-
 LEN() {
-    
-    local haystack="$1"
-    local delimiter="$2"
-    
-    [ -n "$debug" ] && echo 
-    [ -n "$debug" ] && echo "function LEN"
-    [ -n "$debug" ] && echo 
-    [ -n "$debug" ] && echo "haystack : $haystack"
-    [ -n "$debug" ] && echo "delimiter : $delimiter"
-    
-    if [ -z "$haystack" ]; then
-        return 0
-    fi
-    
-    if [ -z "$delimiter" ]; then
-    
-        # CHARACTER MODE
-        echo "${#haystack}"
+
+    # Print het aantal karakters van de string; met bytes=1 het aantal
+    # BYTES.
+    #
+    # NB 1: output via printf ZONDER newline; de newline-regel (terminal
+    # of rauw) is de verantwoordelijkheid van de main.
+    # NB 2: tekens = ${#string}. Door de locale-pin bovenaan telt dit
+    # ALTIJD tekens, in elke omgeving.
+    # NB 3: bytes kan NIET via ${#string} (die is char-gebaseerd en
+    # reageert niet betrouwbaar op een locale-wissel halverwege het
+    # script). Robuuste route: LC_ALL=C wc -c, die telt in ELKE
+    # locale bytes. De $((...)) stript de spaties die wc vooraan
+    # zet.
+    # NB 4: resulthasdata is het EMPTY RULE-sein aan de main (NIET
+    # local!): de main decoreert alleen een newline bij data. Wordt
+    # in de main vóór de aanroep geleegd. (LEN print altijd, dus het
+    # sein staat hier structureel — uniformiteit met de familie.)
+
+    local string="$1"
+    local countbytes="$2"   # "1" = bytes, leeg = tekens
+
+    local result=""
+
+    if [ "$countbytes" = "1" ]; then
+        # Bytes: expliciet in C-locale meten (zie NB 3)
+        result=$(( $(printf '%s' "$string" | LC_ALL=C wc -c) ))
     else
-    
-        # TOKEN MODE
-       
-        # Split op delimiter 
-        MAPFILE "$haystack" "$delimiter" "fields"
-        
-        [ -n "$debug" ] && echo 
-        [ -n "$debug" ] && echo '${#fields[@]} : '"${#fields[@]}"
-    
-        
-        [ -n "$debug" ] && echo 
-        echo "${#fields[@]}"
+        # Tekens (default): ${#string}, deterministisch door de pin
+        result="${#string}"
     fi
-    
+
+    printf "%s" "$result"
+    resulthasdata=1               # EMPTY RULE-sein (NB 4)
+
+    # Altijd geslaagd: return 0 is expliciet zodat het volgende
+    # statement de status niet kan verstoren (zie LEFT NB 2).
+    return 0
+
 }
 
-# MAIN 
-args=()
-
-#
-stdin_content=""
-# Check voor pipe input
-if IFS='' read -t 0.01 -r -n 1 eerste_karakter; then
-    # Er is daadwerkelijk data. Lees de rest, voeg de marker toe en knip 'm er weer af. (grab the newline)
-    rest=$(cat; echo "$stopper")
-    stdin_content="${eerste_karakter}${rest}"
-    # Verwijder marker + eventuele newline
-    stdin_content="${stdin_content%$stopper}"
-    stdin_content="${stdin_content%$'\n'}"
-    # we willen "" toch NIET vangen.
-    if [ -n "$stdin_content" ]; then
-      args+=("$stdin_content")
-    fi
- else
-   # pipe or file
-   # bacon (en anderen) openen een pipe intern. beiden (-p en -f ) reageren daarop. (f°ck bacon)
-   if [ -p /dev/stdin ] || [ -f /dev/stdin ] ; then
-     stdin_content=$(cat; echo "$stopper")
-     stdin_content="${stdin_content%$stopper}"
-     stdin_content="${stdin_content%$'\n'}"
-     # we willen "" toch NIET vangen.
-     if [ -n "$stdin_content" ]; then
-       args+=("$stdin_content")
-     fi
-   fi
+# --- Stap 1: laat getopt de argumenten normaliseren ---
+PARSED=$(getopt -o hvif:b -l help,version,stdin,verbose,file:,bytes -n "$MYBASENAME" -- "$@")
+retval="$?"
+if ! OK "$retval" ; then
+    # getopt heeft de foutmelding al op stderr gezet
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
 fi
 
-[ -n "$verbose" ] && echo
-endofoptions=""
-for arg in "$@"; do
-   
-    [ -n "$verbose" ] && echo "arg : $arg"
-    
-    case "$arg" in
-        
+# --- Stap 2: zet de genormaliseerde argumenten terug in $1, $2, ... ---
+eval set -- "$PARSED"
+
+# --- Stap 3: verwerk opties ---
+while true; do
+    case "$1" in
         -h|--help)
-            
-            if [ -z "$endofoptions" ]; then
-              show_usage
-              exit 0
-            fi
-            args+=("$arg")
+            HELP
+            exit 0
             ;;
-        
         -v|--version)
-            if [ -z "$endofoptions" ]; then
-              echo "$VERSION"
-              exit 0
-            fi
-            args+=("$arg")
+            echo "$MYBASENAME $VERSION"
+            exit 0
             ;;
-        
-        --verbose|--debug)
-        
-           if [ -n "$endofoptions" ]; then 
-             args+=("$arg") 
-           fi
-           
-           ;;
-        
-        --dryrun)
-            if [ -z "$endofoptions" ]; then
-              dryrun=1
-            else   
-              args+=("$arg")
-            fi
+        --verbose)
+          verbose="1"
+          shift
             ;;
-            
+
+        -b|--bytes)
+            bytesmode="1"
+            shift
+            ;;
+
+        -i|--stdin)
+            stdin="1"
+            shift
+            ;;
+
+        -f|--file)
+            filename="$2"
+            ! FILEEXISTS "$filename"  && {
+                echo "$MYBASENAME: $filename does not exist." >&2
+                exit 123
+              }
+           [ ! -r "$filename" ] && {
+                echo "$MYBASENAME: cannot read file: $filename" >&2
+                exit 123
+              }
+            shift 2
+            ;;
+
         --)
-            if [ -z "$endofoptions" ]; then
-              shift
-              endofoptions="1" 
-              endofoptionstoggle="1"
-            else
-              args+=("$arg")
-            fi
+            shift
+            break
             ;;
-                
-    #    -*)
-    #        # what about a megative number ?
-    #        if [ -z "$endofoptions" ]; then
-    #          args+=("$arg")
-    #        else
-    #          echo "$MYBASENAME: Unknown option $arg" >&2
-    #          exit 123
-    #        fi
-    #        ;;
-          
-        *) 
-            args+=("$arg")
+        *)
+            echo "$MYBASENAME: internal error while parsing arguments" >&2
+            exit 123
             ;;
     esac
-    
 done
 
-# Valideer aantal argumenten
-if [ "${#args[@]}" -lt 1 ]; then
-    echo "$MYBASENAME: Need text" >&2
-    # show_usage
+if ! ISNULL "$stdin" && ! ISNULL "$filename" ; then
+    echo "$MYBASENAME: cannot use both -i/--stdin and -f/--file" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
     exit 123
 fi
 
-if [ "${#args[@]}" -gt 2 ]; then
-    echo "$MYBASENAME: Too many arguments" >&2
-    # show_usage
-    exit 123
+source=""
+havesource=""
+if ! ISNULL "$stdin" ; then
+  stopper=$'\x01__END__\x01'
+  source=$(cat; printf '%s' "$stopper")
+  source=${source%"$stopper"}
+  havesource=1
+else
+  if ! ISNULL "$filename" ; then
+     stopper=$'\x01__END__\x01'
+     source=$(cat -- "$filename"; printf '%s' "$stopper")
+     source=${source%"$stopper"}
+     havesource=1
+  fi
 fi
 
-LEN "${args[@]}"
-[ -n "$debug" ] && echo 
-exit $?
+[ -n "$verbose" ] && echo >&2
+[ -n "$verbose" ] && echo "\$# : $#" >&2
+[ -n "$verbose" ] && echo "havesource : $havesource" >&2
+[ -n "$verbose" ] && echo "bytesmode : $bytesmode" >&2
+
+if ! ISNULL "$havesource" ; then
+  # geen positionele argumenten toegestaan
+  if [ $# -gt 0 ]; then
+    echo "$MYBASENAME: too many arguments (source comes from stdin/file)" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+else
+  # <string>
+  if [ $# -gt 1 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  if [ $# -lt 1 ]; then
+    echo "$MYBASENAME: need 1 argument (string)" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  source="$1"
+fi
+
+[ -n "$verbose" ] && {
+  echo >&2
+  echo "source : $source" >&2
+}
+
+# EMPTY RULE-sein leeghalen vóór de aanroep
+resulthasdata=""
+
+LEN "$source" "$bytesmode"
+# NB: $? (exit-status van de functie), NIET $! (PID van het laatste
+# achtergrondproces). Zie de LEFT NB over "numeric argument required".
+retval="$?"
+
+# retval 123 enz. = echte fout: niets extra's, direct doorgooien.
+! OK "$retval" && exit "$retval"
+
+# NEWLINE POLICY + EMPTY RULE (template-breed): newline alléén wanneer
+# stdout een terminal is EN er daadwerkelijk data geprint is.
+[ -t 1 ] && [ -n "$resulthasdata" ] && echo
+exit 0

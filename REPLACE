@@ -1,224 +1,284 @@
-#!/bin/env bash
+#!/bin/bash
 
-VERSION="0.20.20"
+# TEMPLATE-REGEL (besluit bij LEN): pin de locale bovenaan de tool.
+# C.UTF-8 zodat ${#string} en substring-expansies ALTIJD tekens tellen
+# en snijden, in elke omgeving — consistent met de hele familie.
+export LC_ALL=C.UTF-8
+
+VERSION="1.1.2"
 MYBASENAME=$(basename "$0")
-SCRIPT_NAME="$MYBASENAME"
 
-char1=$'\x01'
-char2=$'\x02'
-char3=$'\x03'
-stopper="${char1}${char2}${char3}${char2}${char1}"
+OK() {
+    [ "$1" = "0" ] && return 0
+    return 1
+}
 
-show_usage() {
+FILEEXISTS()     { [[ -e "$1" ]]; }
+
+ISNULL() {
+    # Check of variabele niet bestaat OF leeg is
+    [ -z "${1}" ]
+}
+
+HELP() {
     cat << EOF
-    
-Usage: $SCRIPT_NAME [option] <haystack> <needle> <replacement>
 
-<haystack> can be replaced with piped input.
+Usage:
+  $MYBASENAME <haystack> <needle> [<replacement>]
+  echo <haystack> | $MYBASENAME -i <needle> [<replacement>]
+  $MYBASENAME -f <file> <needle> [<replacement>]
 
 Substitutes ALL occurrences of <needle> in <haystack> with <replacement>.
 The <needle> can be a single line or multiple lines.
 The <replacement> does not need to be the same size as the substring.
+If <replacement> is omitted, every occurrence of <needle> is deleted.
 
-Examples:
-  $SCRIPT_NAME "Hello world" world "everyone"
-  $SCRIPT_NAME "Some text" me 123
-  echo "Hello world" | $SCRIPT_NAME world "everyone"
-  
-  # Multi-line replacement
-  echo "line one
-line two
-line three
-line four" | $SCRIPT_NAME  'line two
-line three' 'line five
-line six'
-
-  # Replacement with newline in replacement
-  echo "one,two,three" | $SCRIPT_NAME ',' $',\n'
+Parameters:
+  haystack     - The string to search in. Can be given as the first argument,
+                 via a pipe with option -i/--stdin, or from a file with
+                 option -f/--file.
+  needle       - The text to be replaced. Matched literally (not as a
+                 glob pattern). May be multi-line. Must be non-empty.
+  replacement  - Optional: the replacement text (default: empty, i.e. delete).
 
 Options:
-  -h, --help           Show this help message
-  -v, --version        Show version information
-  
-  in case you want --help, --version or -- itself as an argument:
-  --                   End of options 
-          
-;°)
-  
+  -h, --help         Show this help message
+  -v, --version      Show version information
+  --verbose          Show some verbose information (to stderr)
+  -i, --stdin        Take <haystack> from stdin.
+  -f, --file <file>  Take <haystack> from <file>.
+  --                 End of options
+
+Argument conventions:
+  Without -i/-f :  <haystack> <needle> [<replacement>]
+  With    -i    :  <needle> [<replacement>]   (haystack comes from stdin)
+  With    -f    :  <needle> [<replacement>]   (haystack comes from file)
+
+  -i and -f are mutually exclusive.
+
+Examples:
+  $MYBASENAME "Hello world" world "everyone"     # -> Hello everyone
+  $MYBASENAME "Some text" me 123                 # -> So123 text
+  echo "Hello world" | $MYBASENAME -i world "everyone"
+
+  # Multi-line needle via stdin:
+  printf 'line one\nline two\nline three\nline four\n' | \\
+    $MYBASENAME -i \$'line two\\nline three' \$'line five\\nline six'
+  # -> line one
+  #    line five
+  #    line six
+  #    line four
+
+  # Replacement containing a newline:
+  echo "one,two,three" | $MYBASENAME -i ',' \$',\\n'
+  # -> one,
+  #    two,
+  #    three
+
+  # Deletion (no replacement):
+  $MYBASENAME "aXbXc" "X"                        # -> abc
+
+Notes:
+  - ALL occurrences are replaced, not just the first one.
+  - The needle is matched literally: no regex, no glob (*, ?, [] are
+    ordinary characters).
+  - An empty needle is an error: nothing would match sensibly, so the
+    haystack is returned unchanged (exit 0) with a note on stderr
+    when --verbose is active.
+  - Replacements may be empty: $MYBASENAME "abc" "b" removes every "b".
+  - If the result is empty, NOTHING is printed (exit 0) — not even a
+    newline on a terminal (EMPTY RULE, template-wide since v1.1.1).
+  - NEWLINE POLICY (template-wide, since v1.1.0): a trailing newline is
+    printed only when stdout is a terminal (like grep/ls). Pipes,
+    command substitutions and files always receive raw data.
+  - -f reads the file and writes to stdout; the file is not modified.
+  - NEVER redirect the output onto the -f input file itself: the shell
+    truncates the target BEFORE the tool runs, leaving an empty file.
+    Recipe: REPLACE -f file "old" "new" > file.tmp && mv file.tmp file
+  - The file must exist and be readable.
+
 EOF
 }
 
-# check only voor verbose & debug first.
-verbose=""
-debug=""
-for arg in "$@"; do
-    [ "$arg" = "--" ] && break
-    [ "$arg" = "--verbose" ] && verbose=1
-    [ "$arg" = "--debug" ] && set -x
-done
-
-if [ -n "$verbose" ] ; then
-  echo
-  echo "$MYBASENAME"
-  echo
-  echo "All arguments one by one:"
-  abc=1
-  for arg in "$@"; do
-    echo "$abc : $arg"
-    ((abc ++))
-  done
-fi  
-
 REPLACE() {
-    
+
     local haystack="$1"
     local needle="$2"
     local replacement="${3:-}"
     local result=""
-    
-    [ -n "$verbose" ] && echo 
-    [ -n "$verbose" ] && echo "haystack : $haystack"
-    [ -n "$verbose" ] && echo 
-    [ -n "$verbose" ] && echo "needle : $needle"
-    [ -n "$verbose" ] && echo 
-    [ -n "$verbose" ] && echo "replacement : $replacement"
-    
+
+    [ -n "$verbose" ] && echo >&2
+    [ -n "$verbose" ] && echo "haystack : $haystack" >&2
+    [ -n "$verbose" ] && echo >&2
+    [ -n "$verbose" ] && echo "needle : $needle" >&2
+    [ -n "$verbose" ] && echo >&2
+    [ -n "$verbose" ] && echo "replacement : $replacement" >&2
+
     # Als needle leeg is, geef dan haystack terug
     if [ -z "$needle" ]; then
-      if [ -n "$haystack" ]; then
-        echo "$haystack"
-      fi
-      return 0
+        if [ -n "$haystack" ]; then
+            printf "%s" "$haystack"
+            resulthasdata=1               # EMPTY RULE-sein
+        fi
+        return 0
     fi
-    
+
     result="${haystack//"$needle"/"$replacement"}"
-    
-    # Alleen output als resultaat niet leeg is
-    if [ -n "$result" ]; then
-        echo "$result"
+
+    # NB: resulthasdata is het EMPTY RULE-sein aan de main (NIET
+    # local!): de main decoreert alleen een newline bij data. Wordt
+    # in de main vóór de aanroep geleegd.
+    if ! ISNULL "$result" ; then
+        printf "%s" "$result"
+        resulthasdata=1               # EMPTY RULE-sein
     fi
-    
+    return 0
 }
 
-# MAIN 
-args=()
-
-#
-stdin_content=""
-# Check voor pipe input
-if IFS='' read -t 0.01 -r -n 1 eerste_karakter; then
-    # Er is daadwerkelijk data. Lees de rest, voeg de marker toe en knip 'm er weer af. (grab the newline)
-    rest=$(cat; echo "$stopper")
-    stdin_content="${eerste_karakter}${rest}"
-    # Verwijder marker + eventuele newline
-    stdin_content="${stdin_content%$stopper}"
-    stdin_content="${stdin_content%$'\n'}"
-    # we willen "" toch NIET vangen.
-    if [ -n "$stdin_content" ]; then
-      args+=("$stdin_content")
-    fi
- else
-   # pipe or file
-   # bacon (en anderen) openen een pipe intern. beiden (-p en -f ) reageren daarop. (f°ck bacon)
-   if [ -p /dev/stdin ] || [ -f /dev/stdin ] ; then
-     stdin_content=$(cat; echo "$stopper")
-     stdin_content="${stdin_content%$stopper}"
-     stdin_content="${stdin_content%$'\n'}"
-     # we willen "" toch NIET vangen.
-     if [ -n "$stdin_content" ]; then
-       args+=("$stdin_content")
-     fi
-   fi
+# --- Stap 1: laat getopt de argumenten normaliseren ---
+PARSED=$(getopt -o hvif: -l help,version,stdin,verbose,file: -n "$MYBASENAME" -- "$@")
+retval="$?"
+if ! OK "$retval" ; then
+    # getopt heeft de foutmelding al op stderr gezet
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
 fi
 
-[ -n "$verbose" ] && echo
-endofoptions=""
-for arg in "$@"; do
-   
-    [ -n "$verbose" ] && echo "arg : $arg"
-    
-    case "$arg" in
-        
+# --- Stap 2: zet de genormaliseerde argumenten terug in $1, $2, ... ---
+eval set -- "$PARSED"
+
+# --- Stap 3: verwerk opties ---
+while true; do
+    case "$1" in
         -h|--help)
-            
-            if [ -z "$endofoptions" ]; then
-              show_usage
-              exit 0
-            fi
-            args+=("$arg")
+            HELP
+            exit 0
             ;;
-        
         -v|--version)
-            if [ -z "$endofoptions" ]; then
-              echo "$VERSION"
-              exit 0
-            fi
-            args+=("$arg")
+            echo "$MYBASENAME $VERSION"
+            exit 0
             ;;
-        
-        --verbose|--debug)
-        
-           if [ -n "$endofoptions" ]; then 
-             args+=("$arg") 
-           fi
-           
-           ;;
-        
-        --dryrun)
-            if [ -z "$endofoptions" ]; then
-              dryrun=1
-            else   
-              args+=("$arg")
-            fi
+        --verbose)
+          verbose="1"
+          shift
             ;;
-            
+
+        -i|--stdin)
+            stdin="1"
+            shift
+            ;;
+
+        -f|--file)
+            filename="$2"
+            ! FILEEXISTS "$filename"  && {
+                echo "$MYBASENAME: $filename does not exist." >&2
+                exit 123
+              }
+           [ ! -r "$filename" ] && {
+                echo "$MYBASENAME: cannot read file: $filename" >&2
+                exit 123
+              }
+            shift 2
+            ;;
+
         --)
-            if [ -z "$endofoptions" ]; then
-              shift
-              endofoptions="1" 
-              endofoptionstoggle="1"
-            else
-              args+=("$arg")
-            fi
+            shift
+            break
             ;;
-                
-    #    -*)
-    #        # what about a megative number ?
-    #        if [ -z "$endofoptions" ]; then
-    #          args+=("$arg")
-    #        else
-    #          echo "$MYBASENAME: Unknown option $arg" >&2
-    #          exit 123
-    #        fi
-    #        ;;
-          
-        *) 
-            args+=("$arg")
+        *)
+            echo "$MYBASENAME: internal error while parsing arguments" >&2
+            exit 123
             ;;
     esac
-    
 done
 
-# Valideer aantal argumenten
-if [ "${#args[@]}" -lt 2 ]; then
-    echo >&2
-    echo "$MYBASENAME! Need at least haystack and needle" >&2
-    # echo "Try $SCRIPT_NAME --help" >&2
+if ! ISNULL "$stdin" && ! ISNULL "$filename" ; then
+    echo "$MYBASENAME: cannot use both -i/--stdin and -f/--file" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
     exit 123
 fi
 
-if [ "${#args[@]}" -gt 3 ]; then
-    echo >&2
-    echo "$MYBASENAME! Too many arguments" >&2
-    # echo "Try $SCRIPT_NAME --help" >&2
+source=""
+havesource=""
+if ! ISNULL "$stdin" ; then
+  # Capture via de stopper-truc: trailing newline blijft behouden.
+  stopper=$'\x01__END__\x01'
+  source=$(cat; printf '%s' "$stopper")
+  source=${source%"$stopper"}
+  havesource=1
+else
+  if ! ISNULL "$filename" ; then
+     stopper=$'\x01__END__\x01'
+     source=$(cat -- "$filename"; printf '%s' "$stopper")
+     source=${source%"$stopper"}
+     havesource=1
+  fi
+fi
+
+[ -n "$verbose" ] && echo >&2
+[ -n "$verbose" ] && echo "\$# : $#" >&2
+[ -n "$verbose" ] && echo "havesource : $havesource" >&2
+
+if ! ISNULL "$havesource" ; then
+  # <needle> [<replacement>]
+  if [ $# -gt 2 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
     exit 123
+  fi
+  if [ $# -lt 1 ]; then
+    echo "$MYBASENAME: need at least 1 argument (needle)" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  needle="$1"
+  if [ $# = 2 ]; then
+    replacement="$2"
+  else
+    replacement=""
+  fi
+else
+  # <haystack> <needle> [<replacement>]
+  if [ $# -gt 3 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  if [ $# -lt 2 ]; then
+    echo "$MYBASENAME: need at least 2 arguments (haystack, needle)" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  source="$1"
+  needle="$2"
+  if [ $# = 3 ]; then
+    replacement="$3"
+  else
+    replacement=""
+  fi
 fi
 
-# Als er maar 2 argumenten zijn, is replacement leeg
-if [ "${#args[@]}" -eq 2 ]; then
-    args+=("")
-fi
+[ -n "$verbose" ] && {
+  echo >&2
+  echo "source : $source" >&2
+  echo "needle : $needle" >&2
+  echo "replacement : $replacement" >&2
+}
 
-# Voer REPLACE uit
-REPLACE "${args[@]}"
-exit $?
+# EMPTY RULE-sein leeghalen vóór de aanroep
+resulthasdata=""
+
+REPLACE "$source" "$needle" "$replacement"
+# NB: $? (exit-status van de functie), NIET $! (PID van het laatste
+# achtergrondproces). Zie de LEFT NB over "numeric argument required".
+retval="$?"
+! OK "$retval" && exit "$retval"
+
+# NEWLINE POLICY + EMPTY RULE (template-breed): newline alléén wanneer
+# stdout een terminal is EN er daadwerkelijk data geprint is. Een
+# volledige delete geeft dus ook op de terminal niets.
+# NB: deze AND-lijst mag rustig "faal-exiten": er volgt nog een
+# expliciete exit 0 (de LEFT NB 2 geldt alleen voor de LAATSTE regel
+# van een FUNCTIE).
+[ -t 1 ] && [ -n "$resulthasdata" ] && echo
+exit 0

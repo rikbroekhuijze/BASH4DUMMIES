@@ -1,323 +1,484 @@
 #!/bin/bash
 
-VERSION="0.20.24"
+# TEMPLATE-REGEL (besluit bij LEN): pin de locale bovenaan de tool.
+# C.UTF-8 zodat ${#string} en substring-expansies ALTIJD tekens tellen
+# en snijden, in elke omgeving — consistent met de hele familie.
+export LC_ALL=C.UTF-8
+
+# v1.0.1: n = 0 = LIJST-MODE (alle velden, één per regel). Het
+# SPLIT-lijstbroertje woont hiermee ín TOKEN. Zie de NB's bij de
+# functie en de help-notes "LIST MODE".
+
+VERSION="1.0.1"
 MYBASENAME=$(basename "$0")
 
-char1=$'\x01'
-char2=$'\x02'
-char3=$'\x03'
-stopper="${char1}${char2}${char3}${char2}${char1}"
-
-show_usage() {
-    cat << EOF
-
-Usage: $MYBASENAME <text> <n> [<delimiter>]
-
-Extracts the n-th token from a text string.
-Tokens are separated by delimiter (default: space).
-
-Parameters:
-  text        - The string to extract from (can be passed via pipe)
-  n           - Token number to extract:
-                 positive: count from the start (1 = first token)
-                 negative: count from the end (-1 = last token)
-                 0 is invalid
-  delimiter   - Optional: character(s) that separate tokens (default: space)
-
-Examples:
-  $MYBASENAME "one two three four five" 3       # -> three
-  $MYBASENAME "one two three four five" -2      # -> four (second last token)
-  $MYBASENAME "one,two,three,four,five" -2 ","  # -> four (delimiter is ',')
-  echo "one,two,three" | $MYBASENAME -2 ','     # -> two
-  $MYBASENAME "--test--" 2 -- "--"              # -> test (endofoptions as deliliter)
-  
-  # Extract third line from multi-line text
-  echo "line one
-line two
-line three
-line four" | $MYBASENAME -2 $'\n'               # -> line three
-
-Options:
-  -h, --help           Show this help message
-  -v, --version        Show version information
-  
-  in case you want --help, --version or -- itself as an argument:
-  --                   End of options 
-          
-;°)
-  
-EOF
+OK() {
+    [ "$1" = "0" ] && return 0
+    return 1
 }
 
-# check only voor verbose & debug first.
-verbose=""
-debug=""
-for arg in "$@"; do
-    [ "$arg" = "--" ] && break
-    [ "$arg" = "--verbose" ] && verbose=1
-    [ "$arg" = "--debug" ] && set -x
-done
+FILEEXISTS()     { [[ -e "$1" ]]; }
 
-if [ -n "$verbose" ] ; then
-  echo
-  echo "$MYBASENAME"
-  echo
-  echo "All arguments one by one:"
-  abc=1
-  for arg in "$@"; do
-    echo "$abc : $arg"
-    ((abc ++))
-  done
-fi  
+ISNULL() {
+    # Check of variabele niet bestaat OF leeg is
+    [ -z "${1}" ]
+}
 
-MAPFILE() {
-    
+SPLIT() {
+
+    # Array-vuller (in CHANGE heette hij vroeger MAPFILE; de
+    # template-naam is SPLIT). Vult output_array 1-based; LEEGE tokens
+    # worden bewaard (dat is juist de kern van TOKEN/SPLIT: "_a,,b"
+    # heeft een leeg veld 2).
+    #
     # Gebruik:
-    # haystack="-1--test-3-"
-    # delimiter="--"
-    # MAPFILE "$haystack" "$delimiter" "fields" 
-    # for (( i=0; i<${#fields[@]}; i++ )); do
-    #     echo "$i : '${fields[$i]}'"
+    # SPLIT "$haystack" "$delimiter" "fields"
+    # for (( pos=1; pos<=${#fields[@]}; pos++ )); do
+    #     echo "$pos : '${fields[$pos]}'"
     # done
-    
-    # Check of er een array naam is meegegeven
-    if [[ -z "$3" ]]; then
-        echo "MYBASENAME: ERROR in function ${0##*/}: No array name given." >&2
-        exit 123
-    fi
-    
+
     local string="$1"
     local delimiter="$2"
-    local -n output_array="$3"  # nameref naar array
-    
-    [ -n "$verbose" ] && echo 
-    [ -n "$verbose" ] && echo "function MAPFILE"
-    [ -n "$verbose" ] && echo 
-    [ -n "$verbose" ] && echo "string : $string"
-    [ -n "$verbose" ] && echo "delimiter : =>$delimiter<="
-    [ -n "$verbose" ] && echo "output_array : $output_array"
-    
+
+    if (( ${#delimiter} == 0 )); then
+      echo "$MYBASENAME: SPLIT: empty delimiter" >&2
+      return 123
+    fi
+
+    if ISNULL "$3"; then
+        echo "$MYBASENAME: SPLIT: no array name given" >&2
+        return 123
+    fi
+    local -n output_array="$3"
+
+    [ -n "$verbose" ] && echo >&2
+    [ -n "$verbose" ] && echo "function SPLIT" >&2
+    [ -n "$verbose" ] && echo >&2
+    [ -n "$verbose" ] && echo "string : $string" >&2
+    [ -n "$verbose" ] && echo "delimiter : =>$delimiter<=" >&2
+
     output_array=()
-    local current=""
-    local abc=0
     local dlen=${#delimiter}
     local slen=${#string}
-    local bcd=1  # start op index 1
-    
-    while [[ $abc -lt $slen ]]; do
-        # Check if we have delimiter at position i
+
+    local start=0
+    local abc=0
+    local idx=1
+
+    while (( abc < slen )); do
         if [[ "${string:$abc:$dlen}" == "$delimiter" ]]; then
-            output_array["$bcd"]="$current"
-            current=""
+            output_array["$idx"]="${string:$start:$((abc-start))}"
             ((abc += dlen))
-            ((bcd++))
+            ((idx++))
+            start=$abc
         else
-            current+="${string:$abc:1}"
             ((abc++))
         fi
     done
 
-    output_array["$bcd"]="$current"
-    ((bcd++))
-    
-    [ -n "$verbose" ] && echo 
-    [ -n "$verbose" ] && echo "aantal : ${#output_array[@]}" 
+    output_array["$idx"]="${string:$start}"
+    ((idx++))
+
+    [ -n "$verbose" ] && echo >&2
+    [ -n "$verbose" ] && echo "aantal : ${#output_array[@]}" >&2
     if [ -n "$verbose" ] ; then
       for (( abc=1; abc<=${#output_array[@]}; abc++ )); do
-        echo "$abc : '${output_array[$abc]}'"
+        echo "$abc : '${output_array[$abc]}'" >&2
       done
     fi
-   
+}
+
+HELP() {
+    # NB: de heredoc is unquoted (variabelen $MYBASENAME moeten wel
+    # expanden), dus alle DOLLAR-tekens die LETTERLIJK in de help
+    # moeten staan zijn ge-escaped met backslash.
+    cat << EOF
+
+Usage:
+  $MYBASENAME <text> <n> [<delimiter>]
+  echo <text> | $MYBASENAME -i <n> [<delimiter>]
+  $MYBASENAME -f <file> <n> [<delimiter>]
+
+Extracts the n-th token from a text string.
+Tokens are separated by <delimiter> (default: space).
+TOKEN is an ADDRESS tool for fields: it looks up field number n.
+
+With n = 0, TOKEN switches to LIST MODE: it prints ALL fields,
+one per line (this is the former "SPLIT" list tool, now built in).
+
+Parameters:
+  text        - The source string. Can be given as the first argument,
+                via a pipe with option -i/--stdin, or from a file with
+                option -f/--file.
+  n           - Token number:
+                  positive N -> count from the start (1 = first token)
+                  negative N -> count from the END (-1 = last token,
+                                -2 = second last, ...)
+                  0          -> LIST MODE: all fields, one per line
+  delimiter   - Optional: character(s) that separate tokens
+                (default: space). Multi-character delimiters are
+                supported ("::", \$'\\n', "--", ...).
+
+Output and exit codes — ADDRESS mode (n not 0):
+  Token found and non-empty : token on stdout, exit 0
+  Token found but EMPTY     : no output, exit 0 — the address EXISTS,
+                              there is just no data (check emptiness
+                              of the captured output with [ -z ])
+  Token does not exist      : no output, exit 1 — symmetric with
+                              MID's "address does not exist". Note
+                              the difference with INSTR, which prints
+                              a '0' on not-found; TOKEN prints nothing.
+  Usage error               : error on stderr, exit 123
+
+Output and exit codes — LIST mode (n = 0):
+  All fields, one per line, EVERY line newline-terminated (the
+  line-oriented convention of cut/seq/grep: "wc -l" equals the field
+  count, in pipes too). Empty fields print as empty lines, so field
+  numbering stays visible. Exit 0.
+
+Options:
+  -h, --help         Show this help message
+  -v, --version      Show version information
+  --verbose          Show some verbose information (to stderr)
+  -i, --stdin        Take <text> from stdin.
+  -f, --file <file>  Take <text> from <file>.
+  --                 End of options: everything AFTER it is taken
+                     literally (no option processing).
+
+Argument conventions:
+  Without -i/-f :  <text> <n> [<delimiter>]
+  With    -i    :  <n> [<delimiter>]   (text comes from stdin)
+  With    -f    :  <n> [<delimiter>]   (text comes from file)
+
+  -i and -f are mutually exclusive.
+
+IMPORTANT — arguments starting with a minus sign:
+  getopt treats every argument that starts with "-" as an option, so a
+  negative <n> (or a text/delimiter starting with "-") must be
+  protected by putting -- BEFORE the FIRST of them:
+
+  $MYBASENAME "one two three" -- -2    # -> two   (correct: -- before -2)
+  $MYBASENAME -- "--test--" 2 "--"     # -> test  (correct: -- protects
+                                        #    the text AND the delimiter)
+  $MYBASENAME "one two three" -2 --    # ERROR: "-2" is parsed as an option!
+
+  Rule of thumb: place -- directly in front of the FIRST argument that
+  starts with a minus sign. (n = 0 needs no protection.)
+
+Examples (address mode):
+  $MYBASENAME "one two three four five" 3       # -> three
+  $MYBASENAME "one two three four five" -- -2   # -> four (second last)
+  $MYBASENAME "one,two,three,four,five" -- -2 , # -> four (delimiter ',')
+  echo "one,two,three" | $MYBASENAME -i 2 ","   # -> two
+  $MYBASENAME -- "--test--" 2 "--"              # -> test (the "--"
+                                                 #    inside splits too)
+  printf 'one\\ntwo\\nthree\\n' | $MYBASENAME -i 3 \$'\\n'   # -> three
+
+  # EMPTY fields exist and are exit 0, silent:
+  $MYBASENAME "a,,b" 2 ","                      # -> (no output, exit 0)
+  $MYBASENAME "a  b" 2                          # -> (no output, exit 0;
+                                                 #    double space = empty
+                                                 #    token 2)
+
+  # Missing fields are exit 1, silent:
+  $MYBASENAME "one two" 5                       # -> (no output, exit 1)
+  $MYBASENAME "one two" -- -3                   # -> (no output, exit 1)
+
+Examples (LIST mode, n = 0):
+  $MYBASENAME "a,b,c" 0 ","                     # three lines: a, b, c
+  $MYBASENAME "a,,b" 0 ","                       # three lines: a, (empty), b
+  $MYBASENAME "a,b," 0 ","                       # three lines: a, b, (empty)
+  printf 'one::two' | $MYBASENAME -i 0 "::"     # two lines
+  $MYBASENAME "a,b,c" 0 "," | wc -l             # -> 3
+
+Relationship to the family:
+  TOKEN is the field-level counterpart of MID (position-level):
+  both are ADDRESS tools. Since v1.0.1 the LIST form (n = 0) lives
+  inside TOKEN itself — TOKEN 0 prints all fields, one per line,
+  and is the family's line-oriented shape (the glue to grep/sort/
+  wc/while-read pipelines).
+
+Notes:
+  - Tokens are split literally, left to right, non-overlapping.
+  - EMPTY tokens are preserved and have addresses: "a,,b" has tokens
+    a, (empty), b — this is what makes field addressing meaningful.
+    (COLLAPSE does the opposite: it removes them.)
+  - The delimiter itself never appears in the output.
+  - A trailing newline coming from stdin or a file is DATA: split on
+    \$'\\n', "one\\ntwo\\n" has THREE tokens: one, two, (empty).
+  - LIST MODE (n = 0) is line-oriented: every field line is
+    newline-terminated in EVERY destination (terminal, pipe, file).
+    That is the cut/seq/grep convention and differs deliberately from
+    the scalar tools: here the newlines ARE the data structure, so
+    "wc -l" counts fields correctly everywhere.
+  - Empty source in LIST mode: SPLIT always produces at least one
+    field, so an empty source gives ONE empty line (field 1 exists
+    and is empty — the same field the address mode sees, only shown
+    as its line instead of suppressed by the empty rule).
+  - NEWLINE POLICY (template-wide, scalar/ADDRESS mode): a trailing
+    newline is printed only when stdout is a terminal (like grep/ls).
+    Pipes, command substitutions and files always receive raw data —
+    so "TOKEN ... | LEN -i" counts the token alone.
+  - EMPTY RULE (template-wide, ADDRESS mode): an empty-but-existing
+    token prints NOTHING — not even the bare newline on a terminal.
+    Decoration only ever accompanies real data. (In LIST mode empty
+    fields print as empty LINES — that is representation of data,
+    not decoration.)
+  - -f reads the file and writes to stdout; the file is not modified.
+  - The file must exist and be readable.
+
+EOF
 }
 
 TOKEN() {
-    
+
+    # Veld n uit de haystack; positief vanaf begin, negatief vanaf
+    # het einde, 0 = LIJST-MODE (alle velden, één per regel).
+    # ADDRESS-tool-taxonomie:
+    #   123 = gebruikersfout (n niet-integer)
+    #     1 = token bestaat niet (buiten bereik) — GEEN output
+    #     0 = token bestaat; leeg token = stil (empty rule), de
+    #         resulthasdata-vlag seint alleen bij echte data.
+    # LIJST-MODE: altijd 0, output = N voltooide regels.
+    #
+    # NB 1: in v1.0.0 was n = 0 een GEbruikersfout (123). Het fossiel
+    # 0.21 sloot hier het HELE proces af met "[ "$n" = "0" ] &&
+    # exit 0" — een exit IN de functie, stil, en in strijd met z'n
+    # eigen help ("0 is invalid"). Sinds v1.0.1 heeft 0 de nieuwe
+    # betekenis "alle velden".
+    # NB 2: de fossiel-reeksgrens was "index < 0", waardoor index 0
+    # (bijv. n = -count-1) doorliep naar fields[0] — unset, dus stil
+    # exit 0 in plaats van "bestaat niet" (1). Gecorrigeerd: < 1.
+    # NB 3: output via printf; empty rule via resulthasdata (NIET
+    # local — het is een sein aan de main). In LIST mode zet de
+    # functie listmode=1 zodat de main GEEN terminal-newline meer
+    # toevoegt (de regels zijn al voltooid: newline = data).
+
     local haystack="$1"
     local n="$2"
     local delimiter="$3"
-    
-    [ -n "$verbose" ] && echo 
-    [ -n "$verbose" ] && echo "function TOKEN"
-    [ -n "$verbose" ] && echo 
-    [ -n "$verbose" ] && echo "haystack : $haystack"
-    [ -n "$verbose" ] && echo "n : $n"
-    [ -n "$verbose" ] && echo "delimiter : =>$delimiter<="
-    
-    [ "$n" -eq 0 ] && exit 0
-    
-    # Als delimiter niet is meegegeven, gebruik spatie
+
+    # delimiter niet meegegeven (of leeg) -> default spatie
     if [ -z "$delimiter" ]; then
         delimiter=" "
     fi
-    
-    [ -n "$verbose" ] && echo "delimiter : =>$delimiter<="
-    
-    # Validatie: n moet een getal zijn en mag niet 0 zijn
-    if [[ ! "$n" =~ ^-?[0-9]+$ ]] || [ "$n" -eq 0 ]; then
-        echo "$MYBASENAME: n must be a non-zero integer" >&2
+
+    # Validatie: n moet een integer zijn (0 is sinds v1.0.1 LEGAAL:
+    # lijst-mode)
+    if [[ ! "$n" =~ ^-?[0-9]+$ ]]; then
+        echo "$MYBASENAME: n must be an integer" >&2
         return 123
     fi
-    
-    # Split op delimiter 
-    MAPFILE "$haystack" "$delimiter" "fields"
-    
-    [ -n "$verbose" ] && echo  
-    [ -n "$verbose" ] && echo "aantal : ${#fields[@]}" 
-    if [ -n "$verbose" ]; then
-      for (( abc=1;abc<="${#fields[@]}";abc++ )) ; do
-        echo "$abc : ${fields["$abc"]}"
-      done
+
+    local fields=()
+
+    ! SPLIT "$haystack" "$delimiter" "fields" && return 123
+
+    local count=${#fields[@]}
+
+    # ---- LIJST-MODE (n = 0) ----
+    if [ "$n" -eq 0 ]; then
+        local f
+        for (( f=1; f<=count; f++ )); do
+            # Elk veld als VOLTOOIDE regel (newline = data, de
+            # cut/seq/grep-conventie). Ook lege velden: een lege
+            # regel houdt de veldnummers kloppend (wc -l = count).
+            printf '%s\n' "${fields[$f]}"
+        done
+        resulthasdata=1
+        listmode=1                  # seint de main: geen extra terminal-NL
+        [ -n "$verbose" ] && echo "lijst-mode: $count velden." >&2
+        return 0
     fi
-     
-    # Bereken de effectieve index
+
+    # ---- ADDRESS-MODE (n <> 0) ----
+
+    # Effectieve index (1-based)
     local index
     if [ "$n" -gt 0 ]; then
         index="$n"
     else
-        index=$((${#fields[@]} + n + 1))
+        index=$((count + n + 1))
     fi
-    
-    [ -n "$verbose" ] && echo 
-    [ -n "$verbose" ] && echo "index : $index"
-    
-    # Check of token bestaat
-    if [ "$index" -lt 0 ] || [ "$index" -gt "${#fields[@]}" ]; then
-    [ -n "$verbose" ] && echo "token bestaat niet."
+
+    [ -n "$verbose" ] && echo "index : $index" >&2
+
+    # Bestaat het adres? (NB 2: grens is < 1, niet < 0)
+    if [ "$index" -lt 1 ] || [ "$index" -gt "$count" ]; then
+        [ -n "$verbose" ] && echo "token bestaat niet." >&2
         return 1
     fi
-    
-    # Alleen echoën als token niet leeg is
-    if [ -n "${fields[index]}" ]; then
-        echo "${fields[index]}"
+
+    # Token bestaat. Leeg -> stil (exit 0); data -> printf + sein.
+    local token="${fields[$index]}"
+    if ! ISNULL "$token" ; then
+        printf "%s" "$token"
+        resulthasdata=1               # EMPTY RULE-sein
     else
-      [ -n "$verbose" ] && echo "token is leeg."
+        [ -n "$verbose" ] && echo "token is leeg." >&2
     fi
-    
+
+    return 0
+
 }
 
-# MAIN 
-args=()
-
-#
-stdin_content=""
-# Check voor pipe input
-if IFS='' read -t 0.01 -r -n 1 eerste_karakter; then
-    # Er is daadwerkelijk data. Lees de rest, voeg de marker toe en knip 'm er weer af. (grab the newline)
-    rest=$(cat; echo "$stopper")
-    stdin_content="${eerste_karakter}${rest}"
-    # Verwijder marker + eventuele newline
-    stdin_content="${stdin_content%$stopper}"
-    stdin_content="${stdin_content%$'\n'}"
-    # we willen "" toch NIET vangen.
-    if [ -n "$stdin_content" ]; then
-      args+=("$stdin_content")
-    fi
- else
-   # pipe or file
-   # bacon (en anderen) openen een pipe intern. beiden (-p en -f ) reageren daarop. (f°ck bacon)
-   if [ -p /dev/stdin ] || [ -f /dev/stdin ] ; then
-     stdin_content=$(cat; echo "$stopper")
-     stdin_content="${stdin_content%$stopper}"
-     stdin_content="${stdin_content%$'\n'}"
-     # we willen "" toch NIET vangen.
-     if [ -n "$stdin_content" ]; then
-       args+=("$stdin_content")
-     fi
-   fi
+# --- Stap 1: laat getopt de argumenten normaliseren ---
+PARSED=$(getopt -o hvif: -l help,version,stdin,verbose,file: -n "$MYBASENAME" -- "$@")
+retval="$?"
+if ! OK "$retval" ; then
+    # getopt heeft de foutmelding al op stderr gezet
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
 fi
 
-[ -n "$verbose" ] && echo
-endofoptions=""
-for arg in "$@"; do
-   
-    [ -n "$verbose" ] && echo "arg : $arg"
-    
-    case "$arg" in
-        
+# --- Stap 2: zet de genormaliseerde argumenten terug in $1, $2, ... ---
+eval set -- "$PARSED"
+
+# --- Stap 3: verwerk opties ---
+while true; do
+    case "$1" in
         -h|--help)
-            
-            if [ -z "$endofoptions" ]; then
-              show_usage
-              exit 0
-            fi
-            args+=("$arg")
+            HELP
+            exit 0
             ;;
-        
         -v|--version)
-            if [ -z "$endofoptions" ]; then
-              echo "$VERSION"
-              exit 0
-            fi
-            args+=("$arg")
+            echo "$MYBASENAME $VERSION"
+            exit 0
             ;;
-        
-        --verbose|--debug)
-        
-           if [ -n "$endofoptions" ]; then 
-             args+=("$arg") 
-           fi
-           
-           ;;
-        
-        --dryrun)
-            if [ -z "$endofoptions" ]; then
-              dryrun=1
-            else   
-              args+=("$arg")
-            fi
+        --verbose)
+          verbose="1"
+          shift
             ;;
-            
+
+        -i|--stdin)
+            stdin="1"
+            shift
+            ;;
+
+        -f|--file)
+            filename="$2"
+            ! FILEEXISTS "$filename"  && {
+                echo "$MYBASENAME: $filename does not exist." >&2
+                exit 123
+              }
+           [ ! -r "$filename" ] && {
+                echo "$MYBASENAME: cannot read file: $filename" >&2
+                exit 123
+              }
+            shift 2
+            ;;
+
         --)
-            if [ -z "$endofoptions" ]; then
-              shift
-              endofoptions="1" 
-              endofoptionstoggle="1"
-            else
-              args+=("$arg")
-            fi
+            shift
+            break
             ;;
-                
-    #    -*)
-    #        # what about a megative number ?
-    #        if [ -z "$endofoptions" ]; then
-    #          args+=("$arg")
-    #        else
-    #          echo "$MYBASENAME: Unknown option $arg" >&2
-    #          exit 123
-    #        fi
-    #        ;;
-          
-        *) 
-            args+=("$arg")
+        *)
+            echo "$MYBASENAME: internal error while parsing arguments" >&2
+            exit 123
             ;;
     esac
-    
 done
 
-# Valideer aantal argumenten
-if [ "${#args[@]}" -lt 2 ]; then
-    echo "$MYBASENAME: Need at least text and token number" >&2
-    #show_usage
+if ! ISNULL "$stdin" && ! ISNULL "$filename" ; then
+    echo "$MYBASENAME: cannot use both -i/--stdin and -f/--file" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
     exit 123
 fi
 
-if [ "${#args[@]}" -gt 3 ]; then
-    echo "$MYBASENAME: Too many arguments" >&2
-    #show_usage
+source=""
+havesource=""
+if ! ISNULL "$stdin" ; then
+  # Capture via de stopper-truc: trailing newline blijft behouden (DATA).
+  stopper=$'\x01__END__\x01'
+  source=$(cat; printf '%s' "$stopper")
+  source=${source%"$stopper"}
+  havesource=1
+else
+  if ! ISNULL "$filename" ; then
+     stopper=$'\x01__END__\x01'
+     source=$(cat -- "$filename"; printf '%s' "$stopper")
+     source=${source%"$stopper"}
+     havesource=1
+  fi
+fi
+
+[ -n "$verbose" ] && echo >&2
+[ -n "$verbose" ] && echo "\$# : $#" >&2
+[ -n "$verbose" ] && echo "havesource : $havesource" >&2
+
+if ! ISNULL "$havesource" ; then
+  # <n> [<delimiter>]
+  if [ $# -gt 2 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
     exit 123
+  fi
+  if [ $# -lt 1 ]; then
+    echo "$MYBASENAME: need at least 1 argument (n)" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  n="$1"
+  if [ $# = 2 ]; then
+    delimiter="$2"
+  else
+    delimiter=" "
+  fi
+else
+  # <text> <n> [<delimiter>]
+  if [ $# -gt 3 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  if [ $# -lt 2 ]; then
+    echo "$MYBASENAME: need at least 2 arguments (text, n)" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  source="$1"
+  n="$2"
+  if [ $# = 3 ]; then
+    delimiter="$3"
+  else
+    delimiter=" "
+  fi
 fi
 
-# Debug: toon args
-[ -n "$verbose" ] && echo 
-if [ -n "$verbose" ] ; then
-  echo "args: ${#args[@]}" 
-  for abc in "${!args[@]}"; do
-     echo "  $abc: '${args[abc]}'" 
-  done
-fi
+[ -n "$verbose" ] && {
+  echo >&2
+  echo "source : $source" >&2
+  echo "n : $n" >&2
+  echo "delimiter : =>$delimiter<=" >&2
+}
 
-# Roep TOKEN aan
-TOKEN "${args[@]}"
+# EMPTY RULE-sein en LIJST-sein leeghalen vóór de aanroep
+resulthasdata=""
+listmode=""
+
+TOKEN "$source" "$n" "$delimiter"
+# NB: $? (exit-status van de functie), NIET $! (PID van het laatste
+# achtergrondproces). Een $! hier geeft "numeric argument required"
+# bij het afsluitende exit en maakt elke exit-code 2 (zie de LEFT NB).
 retval="$?"
-[ -n "$verbose" ] && echo 
-exit "$retval"
+
+# retval 1 = "token bestaat niet": GEEN output, ook geen newline op
+# een terminal. Deze tak MOET vóór de OK-poort (exit 1 is kaal).
+if [ "$retval" -eq 1 ]; then
+    exit 1
+fi
+
+# retval 123 enz. = echte fout: niets extra's, direct doorgooien.
+! OK "$retval" && exit "$retval"
+
+# NEWLINE POLICY + EMPTY RULE (template-breed, ADDRESS mode): newline
+# alléén wanneer stdout een terminal is EN er daadwerkelijk data
+# geprint is. Een leeg (maar bestaand) token krijgt dus ook op de
+# terminal niets.
+# LIJST-MODE (listmode=1): NIETS toevoegen — de regels zijn al
+# voltooid (newline = data, het wc -l-contract).
+# NB: deze AND-lijst mag rustig "faal-exiten": er volgt nog een
+# expliciete exit 0 (de LEFT NB 2 geldt alleen voor de LAATSTE regel
+# van een FUNCTIE).
+[ -z "$listmode" ] && [ -t 1 ] && [ -n "$resulthasdata" ] && echo
+exit 0

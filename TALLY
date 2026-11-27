@@ -1,211 +1,325 @@
 #!/bin/bash
 
-VERSION="0.20.17"
+# TEMPLATE-REGEL (besluit bij LEN): pin de locale bovenaan de tool.
+export LC_ALL=C.UTF-8
+
+# v1.0.0-migratie van fossiel 0.20.17. Semantiek ongewijzigd:
+#   - telt NIET-overlappende voorkomens van <needle> in <haystack>
+#   - position: van waar geteld wordt (1-based karakterpositie,
+#     negatief = vanaf het einde); 0 -> 123 (fossiel al zo, nu ook
+#     netjes gedocumenteerd)
+# Moderniseringen en vangsten:
+#   - HULPFOUT: de fossiel-help claimde TALLY "aaa" "a" -> 2, maar de
+#     tel-loop telt élke niet-overlappende hit: het is 3. Help eerlijk.
+#   - NIEUWE GUARD: een LEEGE needle liet de fossiel in een EINDLOZE
+#     lus belanden (*""* matcht alles, #*""* snijdt niets weg). Nu:
+#     123 (dezelfde les als REPLACE's lege needle).
+#   - NIEUWE GUARD: position moest integer zijn (fossiel crashte met
+#     "integer expression expected" + exit 2); nu regex-check -> 123.
+#   - NB over \${haystack:\$position} met negatieve position: dat is
+#     een negatieve OFFSET (vanaf het einde), GEEN negatieve lengte —
+#     dus niet fataal (de LEFT NB 3-les geldt hier niet). Een position
+#     voorbij het begin telt dus gewoon nul.
+#   - TEL-TOOL-taxononomie (AMOUNT-precedent): het resultaat "0" is
+#     DATA — TALLY print altijd een getal, ook 0.
+
+VERSION="1.0.0"
 MYBASENAME=$(basename "$0")
 
-char1=$'\x01'
-char2=$'\x02'
-char3=$'\x03'
-stopper="${char1}${char2}${char3}${char2}${char1}"
+OK() {
+    [ "$1" = "0" ] && return 0
+    return 1
+}
 
-show_usage() {
+FILEEXISTS()     { [[ -e "$1" ]]; }
+
+ISNULL() {
+    [ -z "${1}" ]
+}
+
+HELP() {
+    # NB: de heredoc is unquoted; letterlijke dollars ge-escaped.
     cat << EOF
 
-Usage: $MYBASENAME <haystack> <needle> [<position>]
+Usage:
+  $MYBASENAME <haystack> <needle> [<position>]
+  echo <haystack> | $MYBASENAME -i <needle> [<position>]
+  $MYBASENAME -f <file> <needle> [<position>]
 
-Counts how many times <needle> occurs in <haystack>,
-optionally starting at <position>.
+Counts how many NON-OVERLAPPING times <needle> occurs in <haystack>,
+optionally starting from <position>.
 
 Parameters:
-  text        - The string to search in (can be passed via pipe)
-  needle      - What to count
-  position    - from where to count, negative is couting from the end
-  
-Examples:
-  $MYBASENAME "bla bla bla" "bla"           # -> 3 
-  $MYBASENAME "blabla bla bla" "bla"        # -> 4 
-  echo "a,b,c,a,b,c" | $MYBASENAME "a"      # -> 2 
-  echo "a,b,c,aa,b,c" | $MYBASENAME "a"     # -> 3 
-  echo "aaa" | $MYBASENAME "a"              # -> 2 
+  haystack    - The string to search in. Can be given as the first
+                argument, via a pipe with option -i/--stdin, or from
+                a file with option -f/--file.
+  needle      - What to count. Must be non-empty: an empty needle is
+                a usage error (exit 123) — it would match everywhere
+                and never shrink the haystack (infinite loop guard).
+  position    - Optional: count from this character position onward.
+                1-based: 1 = whole string (default).
+                Negative N = start N characters before the end.
+                0 = INVALID (exit 123): counting starts at 1.
+                A position pointing before the start (very negative)
+                has nothing left to count: the result is 0.
+
+Output and exit codes:
+  Count           : the number as text, exit 0 — ALWAYS a number,
+                    also "0" (count-tool taxology, like AMOUNT)
+  Empty haystack  : "0", exit 0
+  Usage error     : error on stderr, exit 123 (empty needle,
+                    non-integer position, position 0)
 
 Options:
-  -h, --help           Show this help message
-  -v, --version        Show version information
-  
-  in case you want --help, --version or -- itself as an argument:
-  --                   End of options 
-          
-;°)
-  
+  -h, --help         Show this help message
+  -v, --version      Show version information
+  --verbose          Show some verbose information (to stderr)
+  -i, --stdin        Take <haystack> from stdin.
+  -f, --file <file>  Take <haystack> from <file>.
+  --                 End of options: everything AFTER it is taken
+                     literally (no option processing).
+
+Argument conventions:
+  Without -i/-f :  <haystack> <needle> [<position>]
+  With    -i    :  <needle> [<position>]
+  With    -f    :  <needle> [<position>]
+
+  -i and -f are mutually exclusive.
+
+IMPORTANT — negative positions and needles starting with "-":
+  getopt treats every argument starting with "-" as an option.
+  Protect with -- BEFORE the first such argument:
+
+  $MYBASENAME "ababa" "a" -- -1   # correct
+  $MYBASENAME "ab" "-a"           # ERROR: "-a" is parsed as option!
+  $MYBASENAME "ab" -- "-a"        # correct
+
+Examples:
+  $MYBASENAME "bla bla bla" "bla"      # -> 3
+  $MYBASENAME "blabla bla bla" "bla"   # -> 4 (spans word borders)
+  echo "a,b,c,a,b,c" | $MYBASENAME -i "a"
+                                       # -> 2
+  $MYBASENAME "a,b,c,aa,b,c" "a"       # -> 3 (aa counts twice!)
+  $MYBASENAME "aaa" "a"                # -> 3 (non-overlapping runs)
+  $MYBASENAME "aaa" "aa"               # -> 1 (no overlap counting)
+  $MYBASENAME "abcabc" "bc"            # -> 2
+  $MYBASENAME "bla bla" "b" 2          # -> 1 (count from position 2)
+  $MYBASENAME "ababa" "a" -- -1        # -> 1 (only the last "a")
+  $MYBASENAME "ababa" "a" -- -3        # -> 2 (last two "a"s)
+  $MYBASENAME "" "x"                   # -> 0, exit 0
+  echo "Hi\\n" | $MYBASENAME -i "i"    # -> 1 (trailing NL is data,
+                                        #    not an "i")
+
+Relationship to the family:
+  TALLY is INSTR's counting brother: INSTR finds WHERE a needle
+  lives, TALLY counts HOW OFTEN. Same search engine philosophy:
+  literal matching, no regex, no globs. TALLY told the family where
+  to cut during surgery more than once (naaldcontrole vóór REPLACE).
+
+Notes:
+  - Matching is LITERAL: no regex, no glob (*, ?, [] are ordinary
+    characters).
+  - Non-overlapping: after each hit, counting resumes AFTER it
+    ("aaa" with needle "aa" counts 1, not 2).
+  - A trailing newline from stdin or a file is DATA: it can be
+    counted (needle \$'\\n').
+  - NEWLINE POLICY (template-wide): a trailing newline is printed
+    only when stdout is a terminal (like grep/ls). Pipes, command
+    substitutions and files always receive raw data.
+  - -f reads the file and writes to stdout; the file is not modified.
+  - The file must exist and be readable.
+
 EOF
 }
 
-# check only voor verbose & debug first.
-verbose=""
-debug=""
-for arg in "$@"; do
-    [ "$arg" = "--" ] && break
-    [ "$arg" = "--verbose" ] && verbose=1
-    [ "$arg" = "--debug" ] && set -x
-done
-
-if [ -n "$verbose" ] ; then
-  echo
-  echo "$MYBASENAME"
-  echo
-  echo "All arguments one by one:"
-  abc=1
-  for arg in "$@"; do
-    echo "$abc : $arg"
-    ((abc ++))
-  done
-fi  
-
 TALLY() {
-    
+
+    # Tel niet-overlappende voorkomens; position = startpunt.
+    #
+    # NB 1: lege needle -> 123 (eindloze-lus-guard; REPLACE-les).
+    # NB 2: \${haystack:\$position} met negatieve position is een
+    # negatieve OFFSET (vanaf het einde), niet een negatieve lengte —
+    # niet fataal (LEFT NB 3 geldt hier NIET). Voorbij het begin =
+    # lege rest = telling 0.
+    # NB 3: count-tool: "0" is data, exit 0 (AMOUNT-precedent).
+    # NB 4: return 0 expliciet (LEFT NB 2).
+
     local haystack="$1"
     local needle="$2"
-    local position="${3:-1}"
+    local position="$3"
     local count=0
-    
-    if [ "$position" -gt "0" ] ; then
+
+    # Guard: lege needle (NB 1)
+    if [ -z "$needle" ]; then
+        echo "$MYBASENAME: needle must not be empty" >&2
+        return 123
+    fi
+
+    # Position moet een niet-nul integer zijn
+    if [[ ! "$position" =~ ^-?[0-9]+$ ]] || [ "$position" -eq 0 ]; then
+        echo "$MYBASENAME: position must be a non-zero integer" >&2
+        return 123
+    fi
+
+    if [ "$position" -gt 0 ] ; then
       position=$(( position-1 ))
     else
-      if [ "$position" -lt "0" ] ; then
-        len="${#haystack}"
-        position=$(( len + position  ))
-      else
-        echo "position can not be 0."  >&2
-        return 123
-      fi
+      position=$(( ${#haystack} + position ))
     fi
-    
-    if [ "$position" != "0" ] ; then
+
+    [ -n "$verbose" ] && echo "effectieve start-offset : $position" >&2
+
+    if [ "$position" -gt 0 ] ; then
           haystack="${haystack:$position}"
     fi
-    
-    # Tel ALLE voorkomens van substring
+    # position <= 0: hele haystack (bij negatief-voorbij-het-begin
+    # levert de offset-slice vanzelf een lege rest op — NB 2)
+
+    # Tel ALLE niet-overlappende voorkomens
     local temp="$haystack"
     while [[ "$temp" == *"$needle"* ]]; do
         ((count++))
         temp="${temp#*"$needle"}"
     done
-     
-    echo "$count"
-    
+
+    printf "%d" "$count"
+    resulthasdata=1                 # count is altijd data (NB 3)
+
+    return 0
+
 }
 
-# MAIN 
-args=()
-
-#
-stdin_content=""
-# Check voor pipe input
-if IFS='' read -t 0.01 -r -n 1 eerste_karakter; then
-    # Er is daadwerkelijk data. Lees de rest, voeg de marker toe en knip 'm er weer af. (grab the newline)
-    rest=$(cat; echo "$stopper")
-    stdin_content="${eerste_karakter}${rest}"
-    # Verwijder marker + eventuele newline
-    stdin_content="${stdin_content%$stopper}"
-    stdin_content="${stdin_content%$'\n'}"
-    # we willen "" toch NIET vangen.
-    if [ -n "$stdin_content" ]; then
-      args+=("$stdin_content")
-    fi
- else
-   # pipe or file
-   # bacon (en anderen) openen een pipe intern. beiden (-p en -f ) reageren daarop. (f°ck bacon)
-   if [ -p /dev/stdin ] || [ -f /dev/stdin ] ; then
-     stdin_content=$(cat; echo "$stopper")
-     stdin_content="${stdin_content%$stopper}"
-     stdin_content="${stdin_content%$'\n'}"
-     # we willen "" toch NIET vangen.
-     if [ -n "$stdin_content" ]; then
-       args+=("$stdin_content")
-     fi
-   fi
+# --- Stap 1: laat getopt de argumenten normaliseren ---
+PARSED=$(getopt -o hvif: -l help,version,stdin,verbose,file: -n "$MYBASENAME" -- "$@")
+retval="$?"
+if ! OK "$retval" ; then
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
 fi
 
-[ -n "$verbose" ] && echo
-endofoptions=""
-for arg in "$@"; do
-   
-    [ -n "$verbose" ] && echo "arg : $arg"
-    
-    case "$arg" in
-        
+# --- Stap 2: zet de genormaliseerde argumenten terug in $1, $2, ... ---
+eval set -- "$PARSED"
+
+# --- Stap 3: verwerk opties ---
+while true; do
+    case "$1" in
         -h|--help)
-            
-            if [ -z "$endofoptions" ]; then
-              show_usage
-              exit 0
-            fi
-            args+=("$arg")
+            HELP
+            exit 0
             ;;
-        
         -v|--version)
-            if [ -z "$endofoptions" ]; then
-              echo "$VERSION"
-              exit 0
-            fi
-            args+=("$arg")
+            echo "$MYBASENAME $VERSION"
+            exit 0
             ;;
-        
-        --verbose|--debug)
-        
-           if [ -n "$endofoptions" ]; then 
-             args+=("$arg") 
-           fi
-           
-           ;;
-        
-        --dryrun)
-            if [ -z "$endofoptions" ]; then
-              dryrun=1
-            else   
-              args+=("$arg")
-            fi
+        --verbose)
+            verbose="1"
+            shift
             ;;
-            
+        -i|--stdin)
+            stdin="1"
+            shift
+            ;;
+        -f|--file)
+            filename="$2"
+            ! FILEEXISTS "$filename"  && {
+                echo "$MYBASENAME: $filename does not exist." >&2
+                exit 123
+              }
+           [ ! -r "$filename" ] && {
+                echo "$MYBASENAME: cannot read file: $filename" >&2
+                exit 123
+              }
+            shift 2
+            ;;
         --)
-            if [ -z "$endofoptions" ]; then
-              shift
-              endofoptions="1" 
-              endofoptionstoggle="1"
-            else
-              args+=("$arg")
-            fi
+            shift
+            break
             ;;
-                
-    #    -*)
-    #        # what about a megative number ?
-    #        if [ -z "$endofoptions" ]; then
-    #          args+=("$arg")
-    #        else
-    #          echo "$MYBASENAME: Unknown option $arg" >&2
-    #          exit 123
-    #        fi
-    #        ;;
-          
-        *) 
-            args+=("$arg")
+        *)
+            echo "$MYBASENAME: internal error while parsing arguments" >&2
+            exit 123
             ;;
     esac
-    
 done
 
-# Valideer aantal argumenten
-if [ "${#args[@]}" -lt 2 ]; then
-    echo "$MYBASENAME: Need at least haystack and needle" >&2
-    # show_usage
+if ! ISNULL "$stdin" && ! ISNULL "$filename" ; then
+    echo "$MYBASENAME: cannot use both -i/--stdin and -f/--file" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
     exit 123
 fi
 
-if [ "${#args[@]}" -gt 3 ]; then
-    echo "$MYBASENAME: Too many arguments" >&2
-    # show_usage
-    exit 123
+source=""
+havesource=""
+if ! ISNULL "$stdin" ; then
+  stopper=$'\x01__END__\x01'
+  source=$(cat; printf '%s' "$stopper")
+  source=${source%"$stopper"}
+  havesource=1
+else
+  if ! ISNULL "$filename" ; then
+     stopper=$'\x01__END__\x01'
+     source=$(cat -- "$filename"; printf '%s' "$stopper")
+     source=${source%"$stopper"}
+     havesource=1
+  fi
 fi
 
-TALLY "${args[@]}"
-exit $?
+[ -n "$verbose" ] && echo >&2
+[ -n "$verbose" ] && echo "\$# : $#" >&2
+[ -n "$verbose" ] && echo "havesource : $havesource" >&2
+
+if ! ISNULL "$havesource" ; then
+  # <needle> [<position>]
+  if [ $# -gt 2 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  if [ $# -lt 1 ]; then
+    echo "$MYBASENAME: need at least 1 argument (needle)" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  needle="$1"
+  position="1"
+  if [ $# = 2 ]; then
+    position="$2"
+  fi
+else
+  # <haystack> <needle> [<position>]
+  if [ $# -gt 3 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  if [ $# -lt 2 ]; then
+    echo "$MYBASENAME: need at least 2 arguments (haystack, needle)" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  source="$1"
+  needle="$2"
+  position="1"
+  if [ $# = 3 ]; then
+    position="$3"
+  fi
+fi
+
+[ -n "$verbose" ] && {
+  echo >&2
+  echo "source : $source" >&2
+  echo "needle : =>$needle<=" >&2
+  echo "position : $position" >&2
+}
+
+resulthasdata=""
+
+TALLY "$source" "$needle" "$position"
+# NB: $? (exit-status van de functie), NIET $! — zie de LEFT NB.
+retval="$?"
+
+! OK "$retval" && exit "$retval"
+
+# NEWLINE POLICY + EMPTY RULE.
+[ -t 1 ] && [ -n "$resulthasdata" ] && echo
+exit 0

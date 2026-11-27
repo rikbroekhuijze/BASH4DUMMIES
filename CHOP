@@ -1,274 +1,353 @@
 #!/bin/bash
 
-VERSION="0.20.24"
+# TEMPLATE-REGEL (besluit bij LEN): pin de locale bovenaan de tool.
+# C.UTF-8 zodat ${#string} en substring-expansies ALTIJD tekens tellen
+# en snijden, in elke omgeving — consistent met de hele familie.
+export LC_ALL=C.UTF-8
+
+# v1.0.0-migratie van fossiel 0.21. Trim-semantiek ongewijzigd:
+#   - default set = whitespace (spatie, tab, newline, CR) — NU als
+#     echte DEFAULT_CHARS-variabele (de fossiel verwees naar een
+#     globale die buiten de functie ergens gedefinieerd moest zijn)
+#   - mode: 0 = beide kanten (default), 1 = links, 2 = rechts
+#   - lege character-set "" valt terug op de default (fossiel-gedrag
+#     via "${2:-$DEFAULT_CHARS}", familiekonsekwent met AMOUNT)
+#   - hulpfout 29 gerepareerd: het verminkte multi-line voorbeeld in
+#     de fossiel-help is herschreven met nette \$'...'-quoting
+
+VERSION="1.0.0"
 MYBASENAME=$(basename "$0")
 
-char1=$'\x01'
-char2=$'\x02'
-char3=$'\x03'
-stopper="${char1}${char2}${char3}${char2}${char1}"
+OK() {
+    [ "$1" = "0" ] && return 0
+    return 1
+}
 
-show_usage() {
+FILEEXISTS()     { [[ -e "$1" ]]; }
+
+ISNULL() {
+    # Check of variabele niet bestaat OF leeg is
+    [ -z "${1}" ]
+}
+
+HELP() {
+    # NB: de heredoc is unquoted (variabelen $MYBASENAME moeten wel
+    # expanden), dus alle DOLLAR-tekens die LETTERLIJK in de help
+    # moeten staan zijn ge-escaped met backslash.
     cat << EOF
 
-Usage: $MYBASENAME <text> [characters] [position]
+Usage:
+  $MYBASENAME <text> [<characters>] [<position>]
+  echo <text> | $MYBASENAME -i [<characters>] [<position>]
+  $MYBASENAME -f <file> [<characters>] [<position>]
 
-Removes specified characters from the left, right, or both sides of a text string.
-By default, whitespace characters are removed (space, tab, newline, carriage return).
+Removes <characters> from the left, right, or both sides of <text>.
+By default, whitespace is removed: space, tab, newline, carriage
+return.
 
 Parameters:
-  text        - The string to be chopped (can be passed via pipe)
-  characters  - Optional: which characters to remove (default: whitespace)
-  position    - Optional: 0=both sides (default), 1=left only, 2=right only
+  text        - The string to chop. Can be given as the first argument,
+                via a pipe with option -i/--stdin, or from a file with
+                option -f/--file.
+  characters  - Optional: WHICH characters to remove (each character
+                in the set is removed individually — order does not
+                matter). Default: whitespace. An EMPTY set ("") falls
+                back to the default whitespace, just like omitting it.
+  position    - Optional: WHERE to chop:
+                  0 = both sides (default)
+                  1 = left side only
+                  2 = right side only
+                Only 0, 1 or 2 are valid; anything else is a usage
+                error (exit 123).
 
-Examples:
-  $MYBASENAME "   hello world   "         # hello world
-  $MYBASENAME "'hello world'" "'"         # hello world
-  echo "   test   " | $MYBASENAME         # test
-  $MYBASENAME "---hello---" "o-l" 2       # remove o,-,l only from the right => ---he
-  $MYBASENAME "   hello   " "" 2          # remove default chars, right side only
-  $MYBASENAME "abcabcdefghighi" "abcghi"  # => def
-  
-  
-  # Remove only spaces, keep newlines
-  $MYBASENAME "  hello world              # => 'hello world
-      " " "                        # => '
+Output and exit codes:
+  Result          : the chopped string, exit 0
+  Empty result    : no output, exit 0 (empty rule: silent) — the
+                    text was ALL chop characters, or empty
+  Usage error     : error on stderr, exit 123 (position not 0/1/2)
 
 Options:
-  -h, --help           Show this help message
-  -v, --version        Show version information
-  
-  in case you want --help, --version or -- itself as an argument:
-  --                   End of options 
-          
-;°)
-  
+  -h, --help         Show this help message
+  -v, --version      Show version information
+  --verbose          Show some verbose information (to stderr)
+  -i, --stdin        Take <text> from stdin.
+  -f, --file <file>  Take <text> from <file>.
+  --                 End of options: everything AFTER it is taken
+                     literally (no option processing).
+
+Argument conventions:
+  Without -i/-f :  <text> [<characters>] [<position>]
+  With    -i    :  [<characters>] [<position>]
+  With    -f    :  [<characters>] [<position>]
+
+  -i and -f are mutually exclusive.
+
+Examples:
+  $MYBASENAME "   hello world   "     # -> hello world
+  $MYBASENAME "'hello world'" "'"     # -> hello world (only the
+                                       #    OUTER quotes are chopped)
+  $MYBASENAME "--" "---hello---" "-" 1     # -> hello--- (left only)
+  $MYBASENAME "--" "---hello---" "o-l" 2   # -> ---he (right only; o, l and
+                                       #    the dashes are in the set)
+  $MYBASENAME "   hello   " "" 2      # -> "   hello" (empty set = the
+                                       #    default whitespace)
+  $MYBASENAME "abcabcdefghighi" "abcghi"
+                                      # -> def (both sides)
+  $MYBASENAME "xyzXyz" "x"            # -> yzXyz (single character set,
+                                       #    both sides)
+  echo "   padded   " | $MYBASENAME -i
+                                      # -> padded (NOTE: the trailing
+                                      #    newline from the pipe is
+                                      #    whitespace too and IS chopped)
+
+Relationship to the family:
+  COLLAPSE removes RUNS of repeated delimiters in the middle;
+  $MYBASENAME removes EDGE characters from the OUTSIDE in. Together
+  they are the cleaning crew: CHOP trims the edges, COLLAPSE tidies
+  the middle.
+
+Notes:
+  - Chopping stops at the FIRST character that is NOT in the set —
+    inner characters are never touched ("axxa" with set "a" gives
+    "xx", set "ax" gives "" because every character is chop-able).
+  - Characters are counted as characters, not bytes (locale pinned:
+    C.UTF-8).
+  - An empty <text> gives empty output, exit 0.
+  - A trailing newline coming from stdin or a file is DATA — and it
+    is whitespace, so the default set chops it. If you want to keep
+    the newline, pass an explicit set WITHOUT it (e.g. " " for
+    spaces only).
+  - NEWLINE POLICY (template-wide): a trailing newline is printed
+    only when stdout is a terminal (like grep/ls). Pipes, command
+    substitutions and files always receive raw data — so
+    "$MYBASENAME ... | LEN -i" counts the chopped string alone.
+  - EMPTY RULE (template-wide): an empty-but-legal result prints
+    NOTHING — not even the bare newline on a terminal.
+  - -f reads the file and writes to stdout; the file is not modified.
+  - The file must exist and be readable.
+
 EOF
 }
 
-# check only voor verbose & debug first.
-verbose=""
-debug=""
-for arg in "$@"; do
-    [ "$arg" = "--" ] && break
-    [ "$arg" = "--verbose" ] && verbose=1
-    [ "$arg" = "--debug" ] && set -x
-done
+CHOP() {
 
-if [ -n "$verbose" ] ; then
-  echo
-  echo "$MYBASENAME"
-  echo
-  echo "All arguments one by one:"
-  abc=1
-  for arg in "$@"; do
-    echo "$abc : $arg"
-    ((abc ++))
-  done
-fi  
+    # Trim de randen: characters uit de set van links/rechts/beide
+    # verwijderen tot de eerste niet-set-karakter.
+    #
+    # NB 1: chopping stopt bij het eerste teken dat NIET in de set
+    # zit — binnenkant wordt nooit aangeraakt.
+    # NB 2: lege character-set = de default whitespace (fossiel-gedrag
+    # via "${2:-$DEFAULT_CHARS}").
+    # NB 3: mode-validatie is gebeurd vóór deze functie (main) — hier
+    # wordt 0/1/2 verondersteld.
+    # NB 4: output via printf ZONDER newline; de terminal-newline is
+    # de verantwoordelijkheid van de main.
+    # NB 5: return 0 expliciet zodat het laatste statement de
+    # status niet kan verstoren (zie de LEFT NB 2).
 
-# Stel default karakters in (whitespace)
-DEFAULT_CHARS=$' \t\n\r'
-
-# CHOP functie - schrijft DIRECT naar stdout
-chop() {
-    
     local string="$1"
-    local chop_characters="${2:-$DEFAULT_CHARS}"
-    local mode="${3:-0}"
-    local line
-    
-    string2="$string"
-    
-    # Valideer mode
-    if ! [[ "$mode" =~ ^[012]$ ]]; then
-      echo "$MYBASENAME: Position must be 0, 1, or 2." >&2
-      exit 123
-    fi
-    
-    # echo "debug : $debug"
-    if [ ! -z "$debug" ] ; then
-      echo
-      echo "string : $string"
-      echo -n "chop_characters in ascii : "
-      echo "$chop_characters" | ASC
-      
-    fi
-    
+    local chop_characters="$2"
+    local mode="$3"
+
+    local result="$string"
+
+    # Links (mode 0 of 1)
     if [ "$mode" = "0" ] || [ "$mode" = "1" ]; then
-    
-      for (( abc=0; abc<${#string}; abc++ )); do
-      
-        char="${string:$abc:1}"
-        
-        for (( bcd=0; bcd<${#chop_characters}; bcd++ )); do
-          toggle=""
-          chop_char="${chop_characters:$bcd:1}"
-          if [ "$char" = "$chop_char" ]; then
-            string2="${string2:1}"
-            toggle="1"
-            break
-          fi
+        while [ -n "$result" ]; do
+            local c="${result:0:1}"
+            if [[ "$chop_characters" == *"$c"* ]]; then
+                result="${result:1}"
+            else
+                break
+            fi
         done
-      
-        if [ -z "$toggle" ] ; then
-          break
-        fi
-      
-      done
     fi
-    
-    string="$string2"
-    
+
+    # Rechts (mode 0 of 2)
     if [ "$mode" = "0" ] || [ "$mode" = "2" ]; then
-    
-      for (( abc=${#string}-1; abc>=0; abc-- )); do
-      
-        char="${string:$abc:1}"
-        
-        for (( bcd=0; bcd<${#chop_characters}; bcd++ )); do
-          toggle=""
-          chop_char="${chop_characters:$bcd:1}"
-          if [ "$char" = "$chop_char" ]; then
-            string2="${string2%?}"
-            toggle="1"
-            break
-          fi
+        while [ -n "$result" ]; do
+            local c="${result: -1}"
+            if [[ "$chop_characters" == *"$c"* ]]; then
+                result="${result%?}"
+            else
+                break
+            fi
         done
-      
-        if [ -z "$toggle" ] ; then
-          break
-        fi
-      
-      done
     fi
-    
-    # Alleen als er output was
-    if [ ! -z "$string2" ] ; then
-      echo "$string2"
+
+    if ! ISNULL "$result" ; then
+        printf "%s" "$result"
+        resulthasdata=1               # EMPTY RULE-sein
+    else
+        [ -n "$verbose" ] && echo "resultaat leeg: stil (empty rule)." >&2
     fi
-    
+
+    return 0
+
 }
 
-# MAIN 
-args=()
-
-#
-stdin_content=""
-# Check voor pipe input
-if IFS='' read -t 0.01 -r -n 1 eerste_karakter; then
-    # Er is daadwerkelijk data. Lees de rest, voeg de marker toe en knip 'm er weer af. (grab the newline)
-    rest=$(cat; echo "$stopper")
-    stdin_content="${eerste_karakter}${rest}"
-    # Verwijder marker + eventuele newline
-    stdin_content="${stdin_content%$stopper}"
-    stdin_content="${stdin_content%$'\n'}"
-    # we willen "" toch NIET vangen.
-    if [ -n "$stdin_content" ]; then
-      args+=("$stdin_content")
-    fi
- else
-   # pipe or file
-   # bacon (en anderen) openen een pipe intern. beiden (-p en -f ) reageren daarop. (f°ck bacon)
-   if [ -p /dev/stdin ] || [ -f /dev/stdin ] ; then
-     stdin_content=$(cat; echo "$stopper")
-     stdin_content="${stdin_content%$stopper}"
-     stdin_content="${stdin_content%$'\n'}"
-     # we willen "" toch NIET vangen.
-     if [ -n "$stdin_content" ]; then
-       args+=("$stdin_content")
-     fi
-   fi
-fi
-
-[ -n "$verbose" ] && echo
-endofoptions=""
-for arg in "$@"; do
-   
-    [ -n "$verbose" ] && echo "arg : $arg"
-    
-    case "$arg" in
-        
-        -h|--help)
-            
-            if [ -z "$endofoptions" ]; then
-              show_usage
-              exit 0
-            fi
-            args+=("$arg")
-            ;;
-        
-        -v|--version)
-            if [ -z "$endofoptions" ]; then
-              echo "$VERSION"
-              exit 0
-            fi
-            args+=("$arg")
-            ;;
-        
-        --verbose|--debug)
-        
-           if [ -n "$endofoptions" ]; then 
-             args+=("$arg") 
-           fi
-           
-           ;;
-        
-        --dryrun)
-            if [ -z "$endofoptions" ]; then
-              dryrun=1
-            else   
-              args+=("$arg")
-            fi
-            ;;
-            
-        --)
-            if [ -z "$endofoptions" ]; then
-              shift
-              endofoptions="1" 
-              endofoptionstoggle="1"
-            else
-              args+=("$arg")
-            fi
-            ;;
-                
-    #    -*)
-    #        # what about a megative number ?
-    #        if [ -z "$endofoptions" ]; then
-    #          args+=("$arg")
-    #        else
-    #          echo "$MYBASENAME: Unknown option $arg" >&2
-    #          exit 123
-    #        fi
-    #        ;;
-          
-        *) 
-            args+=("$arg")
-            ;;
-    esac
-    
-done
-
-# Controleer aantal argumenten
-if [ "${#args[@]}" -lt 1 ]; then
-    exit 0
-fi
-
-if [ "${#args[@]}" -gt 3 ]; then
-    echo >&2
-    echo "$MYBASENAME: Too many arguments." >&2
-    # show_usage
+# --- Stap 1: laat getopt de argumenten normaliseren ---
+PARSED=$(getopt -o hvif: -l help,version,stdin,verbose,file: -n "$MYBASENAME" -- "$@")
+retval="$?"
+if ! OK "$retval" ; then
+    # getopt heeft de foutmelding al op stderr gezet
+    echo "Try '$MYBASENAME --help' for more information." >&2
     exit 123
 fi
 
-# Debug: toon args (uitcommentarieer voor testen)
-if [ ! -z "$debug" ] ; then
-  echo
-  echo "args: ${#args[@]}" >&2
-  for i in "${!args[@]}"; do
-     echo "  $i : =>${args[i]}<=" >&2
-  done
+# --- Stap 2: zet de genormaliseerde argumenten terug in $1, $2, ... ---
+eval set -- "$PARSED"
+
+# --- Stap 3: verwerk opties ---
+while true; do
+    case "$1" in
+        -h|--help)
+            HELP
+            exit 0
+            ;;
+        -v|--version)
+            echo "$MYBASENAME $VERSION"
+            exit 0
+            ;;
+        --verbose)
+          verbose="1"
+          shift
+            ;;
+
+        -i|--stdin)
+            stdin="1"
+            shift
+            ;;
+
+        -f|--file)
+            filename="$2"
+            ! FILEEXISTS "$filename"  && {
+                echo "$MYBASENAME: $filename does not exist." >&2
+                exit 123
+              }
+           [ ! -r "$filename" ] && {
+                echo "$MYBASENAME: cannot read file: $filename" >&2
+                exit 123
+              }
+            shift 2
+            ;;
+
+        --)
+            shift
+            break
+            ;;
+        *)
+            echo "$MYBASENAME: internal error while parsing arguments" >&2
+            exit 123
+            ;;
+    esac
+done
+
+if ! ISNULL "$stdin" && ! ISNULL "$filename" ; then
+    echo "$MYBASENAME: cannot use both -i/--stdin and -f/--file" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
 fi
 
-chop "${args[@]}"
-exit $?
+# De DEFAULT character-set: whitespace (spatie, tab, newline, CR).
+# Lokaal gedefinieerd vóór het gebruik — de fossiel verwees naar een
+# globale DEFAULT_CHARS die niet in de paste stond.
+DEFAULT_CHARS=$' \t\n\r'
+
+source=""
+havesource=""
+if ! ISNULL "$stdin" ; then
+  # Capture via de stopper-truc: trailing newline blijft behouden (DATA
+  # — en whitespace, dus standaard chop-baar).
+  stopper=$'\x01__END__\x01'
+  source=$(cat; printf '%s' "$stopper")
+  source=${source%"$stopper"}
+  havesource=1
+else
+  if ! ISNULL "$filename" ; then
+     stopper=$'\x01__END__\x01'
+     source=$(cat -- "$filename"; printf '%s' "$stopper")
+     source=${source%"$stopper"}
+     havesource=1
+  fi
+fi
+
+[ -n "$verbose" ] && echo >&2
+[ -n "$verbose" ] && echo "\$# : $#" >&2
+[ -n "$verbose" ] && echo "havesource : $havesource" >&2
+
+if ! ISNULL "$havesource" ; then
+  # [<characters>] [<position>]
+  if [ $# -gt 2 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  chopchars=""
+  mode="0"
+  if [ $# -ge 1 ]; then
+    chopchars="$1"
+  fi
+  if [ $# -ge 2 ]; then
+    mode="$2"
+  fi
+else
+  # <text> [<characters>] [<position>]
+  if [ $# -gt 3 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  if [ $# -lt 1 ]; then
+    echo "$MYBASENAME: need at least 1 argument (text)" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  source="$1"
+  chopchars=""
+  mode="0"
+  if [ $# -ge 2 ]; then
+    chopchars="$2"
+  fi
+  if [ $# -ge 3 ]; then
+    mode="$3"
+  fi
+fi
+
+# Validatie: mode moet 0, 1 of 2 zijn (fossiel-gedrag: 123)
+if [[ ! "$mode" =~ ^[012]$ ]]; then
+    echo "$MYBASENAME: position must be 0, 1, or 2." >&2
+    exit 123
+fi
+
+# Lege character-set = de default whitespace (NB 2)
+if ISNULL "$chopchars" ; then
+    chopchars="$DEFAULT_CHARS"
+fi
+
+[ -n "$verbose" ] && {
+  echo >&2
+  echo "source : $source" >&2
+  echo "chopchars : =>$chopchars<=" >&2
+  echo "mode : $mode" >&2
+}
+
+# EMPTY RULE-sein leeghalen vóór de aanroep
+resulthasdata=""
+
+CHOP "$source" "$chopchars" "$mode"
+# NB: $? (exit-status van de functie), NIET $! (PID van het laatste
+# achtergrondproces). Een $! hier geeft "numeric argument required"
+# bij het afsluitende exit en maakt elke exit-code 2 (zie de LEFT NB).
+retval="$?"
+
+# retval 123 enz. = echte fout: niets extra's, direct doorgooien.
+! OK "$retval" && exit "$retval"
+
+# NEWLINE POLICY + EMPTY RULE (template-breed): newline alléén wanneer
+# stdout een terminal is EN er daadwerkelijk data geprint is.
+# NB: deze AND-lijst mag rustig "faal-exiten": er volgt nog een
+# expliciete exit 0 (de LEFT NB 2 geldt alleen voor de LAATSTE regel
+# van een FUNCTIE).
+[ -t 1 ] && [ -n "$resulthasdata" ] && echo
+exit 0

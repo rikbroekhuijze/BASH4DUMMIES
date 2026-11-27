@@ -1,310 +1,452 @@
 #!/bin/bash
 
-# set -x  # Toont elke regel voor uitvoering
-# set -e  # Stopt bij eerste fout
+# TEMPLATE-REGEL (besluit bij LEN): pin de locale bovenaan de tool.
+# C.UTF-8 zodat ${#string} en substring-expansies ALTIJD tekens tellen
+# en snijden, in elke omgeving — consistent met de hele familie.
+# (Oud: LC_ALL=C — dat telde bytes en week af van de rest van de
+# familie bij non-ASCII, bijv. "100 €".)
+export LC_ALL=C.UTF-8
 
-VERSION="0.2.4"
+VERSION="1.0.0"
 MYBASENAME=$(basename "$0")
 SCRIPTNAME="$MYBASENAME"
 
-char1=$'\x01'
-char2=$'\x02'
-char3=$'\x03'
-stopper="${char1}${char2}${char3}${char2}${char1}"
+OK()     {
+  # (heette vroeger SUCCESS; hernoemd naar de template-naam)
+  [ "$1" = "0" ] && return 0
+  return 1
+}
 
-show_usage() {
+FILEEXISTS()     { [[ -e "$1" ]]; }
+
+ISNULL() {
+    # Check of variabele niet bestaat OF leeg is
+    [ -z "${1}" ]
+}
+
+IS(){ [ "$1" = "$2 " ];}
+
+HELP() {
     cat << EOF
-    
-Usage : $MYBASENAME [option] <haystack> <leftmargin> <rightmargin>
 
-Returns a substring from <haystack>, delimited by <leftmargin> on the
-left and <rightmargin> on the right. 
-The delimiters may contain multiple characters.
-They are not part of the returned result. 
+Usage:
+  $MYBASENAME <haystack> <leftmargin> <rightmargin>
+  echo <haystack> | $MYBASENAME -i <leftmargin> <rightmargin>
+  $MYBASENAME -f <file> <leftmargin> <rightmargin>
 
-Examples:
-  $MYBASENAME "hela hola kindercola" "hela " " kindercola"         --> hola
-  echo "hela hola kindercola" | $MYBASENAME "hela " " kindercola"  --> hola
+Returns the substring of <haystack> that lies between <leftmargin> and
+<rightmargin>. Both margins are excluded from the result. Margins may
+consist of multiple characters.
+
+If <leftmargin> occurs more than once, the first occurrence is used.
+The search for <rightmargin> starts after <leftmargin>, so overlapping
+margins are handled left-to-right.
+
+Parameters:
+  haystack    - The string to search in. Can be given as the first
+                argument, via a pipe with -i/--stdin, or from a file
+                with -f/--file.
+  leftmargin  - The string that marks the start of the result. Must be
+                non-empty. May consist of multiple characters.
+  rightmargin - The string that marks the end of the result. Must be
+                non-empty. May consist of multiple characters.
 
 Options:
-  -h, --help           Show this help message
-  -v, --version        Show version information
-  --                   End of options 
-          
-;°)
-  
+  -h, --help         Show this help message
+  -v, --version      Show version information
+  --verbose          Show some verbose information (to stderr)
+  -i, --stdin        Read <haystack> from stdin.
+  -f, --file <file>  Read <haystack> from <file>.
+  --                 End of options
+
+Argument conventions:
+  Without -i/-f :  <haystack> <leftmargin> <rightmargin>
+  With    -i    :  <leftmargin> <rightmargin>   (haystack comes from stdin)
+  With    -f    :  <leftmargin> <rightmargin>   (haystack comes from file)
+
+  -i and -f are mutually exclusive.
+
+Return codes:
+  0    Success. Output was printed, or the substring was empty
+       (in which case NOTHING is printed — not even a newline on a
+       terminal; EMPTY RULE, template-wide).
+  1    A margin was not found, or a margin was empty. No output.
+  123  Usage error (bad arguments, unreadable file, etc.).
+
+Examples (basic):
+  $MYBASENAME "hela hola kindercola" "hela " " kindercola"   # -> hola
+  $MYBASENAME "a[b]c" "[" "]"                                # -> b
+  $MYBASENAME "a::b::c" "::" "::"                            # -> b
+  $MYBASENAME "<tag>content</tag>" "<tag>" "</tag>"          # -> content
+
+Examples (margins not found):
+  $MYBASENAME "abc" "x" "y"        # -> (no output, exit 1)
+  $MYBASENAME "abc" "b" "x"        # -> (no output, exit 1)
+  $MYBASENAME "abc" "x" "b"        # -> (no output, exit 1)
+
+Examples (empty result):
+  $MYBASENAME "ab" "a" "b"         # -> (no output at all, exit 0)
+  $MYBASENAME "aXXb" "X" "X"       # -> (no output at all, exit 0)
+  $MYBASENAME "aXb" "aX" "Xb"      # -> (no output at all, exit 0)
+
+Examples (multiple occurrences, non-overlapping):
+  $MYBASENAME "aXbXcXdXeXf" "X" "X"      # -> b   (first X to second X)
+  $MYBASENAME "aXbXc" "X" "X"            # -> b   (not "bXc")
+  $MYBASENAME "aXXb" "XX" "XX"           # -> (no output, exit 0)
+
+Examples (stdin and file):
+  echo "hela hola kindercola" | $MYBASENAME -i "hela " " kindercola"   # -> hola
+  $MYBASENAME -f file.txt "[" "]"
+
+Notes:
+  - The search for <leftmargin> starts at position 1 (the beginning).
+  - The search for <rightmargin> starts immediately after the end of
+    <leftmargin>. This means overlapping margins are handled left-to-right.
+  - An empty <leftmargin> or <rightmargin> is treated as "not found"
+    (exit 1), not as "match at position 0".
+  - The output is the raw substring, with no trailing newline added.
+  - If the result is empty, no output is printed at all (an empty
+    result is exit 0, not an error).
+  - NEWLINE POLICY (template-wide, since v0.5.0): a trailing newline
+    is printed only when stdout is a terminal (like grep/ls).
+    Pipes, command substitutions and files always receive raw data —
+    so "BETWEEN ... | LEN -i" counts the substring alone.
+  - EMPTY RULE (template-wide, since v0.5.1): an empty but legal
+    result prints NOTHING — not even the bare newline on a terminal.
+    Decoration only ever accompanies real data (grep-style).
+  - With --verbose, diagnostic information goes to stderr, so stdout
+    stays clean and can be captured or piped.
+
 EOF
 }
 
-# check only voor verbose & debug first.
-verbose=""
-debug=""
-for arg in "$@"; do
-    [ "$arg" = "--" ] && break
-    [ "$arg" = "--verbose" ] && verbose=1
-    [ "$arg" = "--debug" ] && set -x
-done
+SUCCESS()     {
+  # backward-compatible alias voor OK (template-naam)
+  OK "$@"
+}
 
-if [ -n "$verbose" ] ; then
-  echo
-  echo "$MYBASENAME"
-  echo
-  echo "All arguments one by one:"
-  abc=1
-  for arg in "$@"; do
-    echo "$abc : $arg"
-    ((abc ++))
-  done
-fi  
+INSTR() {
 
-# Cross-platform versie (werkt ook op macOS)
-if command -v readlink >/dev/null 2>&1 && readlink -f . >/dev/null 2>&1; then
-    SCRIPTPATH="$(readlink -f "${BASH_SOURCE[0]}")"
-else
-    # Fallback voor macOS (gebruik cd + pwd truc)
-    SCRIPTPATH="$( cd "$(dirname "${BASH_SOURCE[0]}")" && pwd )/$(basename "${BASH_SOURCE[0]}")"
-fi
+    # retourneert de absolute positie.
+    # INSTR "abcdef" "c" 3 → 3 (positie van c).
 
-SCRIPTDIR="$(dirname "$SCRIPTPATH")"
-if [ "$(basename "$SCRIPTDIR")" = "BIN" ] ||  [ "$(basename "$SCRIPTDIR")" = "SRC" ] || [ "$(basename "$SCRIPTDIR")" = "MUSEUM" ] ; then
-  DIRECTORY="$(dirname "$SCRIPTDIR")"
-else
-  DIRECTORY="$SCRIPTDIR"
-fi
+    local haystack="$1"
+    local needle="$2"
+    local start="${3:-1}"
+    local pos=0
+    local len=${#haystack}
 
-MAPFILE() {
-    
-    # Gebruik:
-    # haystack="-1--test-3-"
-    # delimiter="--"
-    # MAPFILE "$haystack" "$delimiter" "fields" 
-    # for (( i=0; i<${#fields[@]}; i++ )); do
-    #     echo "$i : '${fields[$i]}'"
-    # done
-    
-    # Check of er een array naam is meegegeven
-    if [[ -z "$3" ]]; then
-        echo "MYBASENAME: ERROR in function ${0##*/}: No array name given." >&2
-        exit 123
+    # Validatie
+    if [ -z "$haystack" ] || [ -z "$needle" ]; then
+        echo 0
+        return 1
     fi
-    
-    local string="$1"
-    local delimiter="$2"
-    local -n output_array="$3"  # nameref naar array
-    
-    [ -n "$verbose" ] && echo 
-    [ -n "$verbose" ] && echo "function MAPFILE"
-    [ -n "$verbose" ] && echo 
-    [ -n "$verbose" ] && echo "string : $string"
-    [ -n "$verbose" ] && echo "delimiter : =>$delimiter<="
-    [ -n "$verbose" ] && echo "output_array : $output_array"
-    
-    output_array=()
-    local current=""
-    local abc=0
-    local dlen=${#delimiter}
-    local slen=${#string}
-    local bcd=1  # start op index 1
-    
-    while [[ $abc -lt $slen ]]; do
-        # Check if we have delimiter at position i
-        if [[ "${string:$abc:$dlen}" == "$delimiter" ]]; then
-            output_array["$bcd"]="$current"
-            current=""
-            ((abc += dlen))
-            ((bcd++))
+
+    # Bepaal startpositie (1-based)
+    local start_pos
+    if [[ "$start" =~ ^-?[0-9]+$ ]]; then
+        if [ "$start" -gt 0 ]; then
+            start_pos=$start
+        elif [ "$start" -lt 0 ]; then
+            start_pos=$((len + start + 1))
         else
-            current+="${string:$abc:1}"
-            ((abc++))
+            start_pos=1
         fi
-    done
-
-    output_array["$bcd"]="$current"
-    ((bcd++))
-    
-    [ -n "$verbose" ] && echo 
-    [ -n "$verbose" ] && echo "aantal : ${#output_array[@]}" 
-    if [ -n "$verbose" ] ; then
-      for (( abc=1; abc<=${#output_array[@]}; abc++ )); do
-        echo "$abc : '${output_array[$abc]}'"
-      done
+    else
+        echo "$MYBASENAME: start must be an integer" >&2
+        return 1
     fi
-   
+
+    start="$start_pos"
+
+    if [[ ! "$start" =~ ^[0-9]+$ ]] || [ "$start" -lt 1 ]; then
+        echo "$MYBASENAME: start position must be a positive integer" >&2
+        return 1
+    fi
+
+    # Converteer naar 0-based voor bash substring
+    local start_0=$((start - 1))
+
+    # Als start buiten bereik is
+    if [ "$start_0" -ge "${#haystack}" ]; then
+        echo 0
+        return 1
+    fi
+
+    # Zoek vanaf startpositie
+    local search_section="${haystack:$start_0}"
+    local prefix="${search_section%%"$needle"*}"
+
+    if [ "$prefix" != "$search_section" ]; then
+        # Gevonden: bereken positie
+        pos=$((start_0 + ${#prefix} + 1))
+        echo "$pos"
+        return 0
+    else
+        echo 0
+        return 1
+    fi
+}
+
+LEN() {
+  echo "${#1}"
+}
+
+LEFT() {
+    local string="$1"
+    local n="$2"
+
+    # Validatie: n moet een getal zijn
+    if [[ ! "$n" =~ ^-?[0-9]+$ ]]; then
+        echo "$MYBASENAME: amount must be an integer" >&2
+        return 123
+    fi
+
+    local result=""
+
+    if [ "$n" -ge 0 ]; then
+        # Positief: eerste n karakters
+        result="${string:0:$n}"
+    else
+        # Negatief: verwijder laatste |n| karakters
+        local remove=$(( -n ))
+        result="${string:0:${#string}-remove}"
+    fi
+
+    # Alleen output als resultaat niet leeg is
+     ! ISNULL "$result" && printf "%s" "$result"
+
+}
+
+MID() {
+    local string="$1"
+    local start="$2"
+    local length="$3"
+    local len=${#string}
+    local result=""
+
+    # Validatie
+    if [[ ! "$start" =~ ^-?[0-9]+$ ]] || [[ ! "$length" =~ ^-?[0-9]+$ ]]; then
+        echo "$MYBASENAME: start and length must be integers" >&2
+        return 1
+    fi
+
+    # Converteer start naar 0-based index
+    if [ "$start" -gt 0 ]; then
+        start=$((start - 1))
+    elif [ "$start" -lt 0 ]; then
+        start=$((len + start))
+    else
+        # start == 0 is invalid (1-based counting starts at 1)
+        return 1
+    fi
+
+    # Check of start binnen bereik is
+    if [ "$start" -lt 0 ] || [ "$start" -ge "$len" ]; then
+        return 1
+    fi
+
+    # Bereken substring op basis van lengte
+    if [ "$length" -gt 0 ]; then
+        # Positieve lengte: naar rechts
+        result="${string:$start:$length}"
+    elif [ "$length" -lt 0 ]; then
+        # Negatieve lengte: naar links
+        local left_start=$((start + length + 1))
+        local left_length=$(( -length ))
+
+        # Check of left_start binnen bereik is
+        if [ "$left_start" -lt 0 ]; then
+            left_start=0
+            left_length=$((start + 1))
+        fi
+
+        result="${string:$left_start:$left_length}"
+    else
+        # length == 0: lege string
+        result=""
+    fi
+
+    # Alleen output als resultaat niet leeg is
+    ! ISNULL "$result" && printf "%s" "$result"
+
 }
 
 BETWEEN(){
-  
+
+# BETWEEN retourneert:
+#   0 = succes, output geprint
+#   1 = margin niet gevonden
+#   2 = leeg resultaat (intern; de main vertaalt dit naar exit 0)
+#   123 = fout
+#
+# NB: alleen de SUCCES-printf zet het resulthasdata-sein (NIET local,
+# # EMPTY RULE): de main mag een leeg resultaat niet decoreren met een
+# kale newline. De retval-2-tak print niets en sein dus ook niet.
+
   local haystack
-  local first
-  local last
+  local left
+  local right
   local start
   local stop
   local len
-  
+
   haystack="$1"
-  first="$2"
-  last="$3"
-  
-  [ -n "$verbose" ] && echo 
-  [ -n "$verbose" ] && echo "haystack : $haystack"
-  [ -n "$verbose" ] && echo "first : $first"
-  [ -n "$verbose" ] && echo "last : $last"
-  
-  start="$(echo "$haystack" | INSTR "$first")"
-  
-  [ -n "$verbose" ] && echo  
-  [ -n "$verbose" ] && echo "start : $start"
-  
+  left="$2"
+  right="$3"
+
+  start="$(INSTR "$haystack" "$left")"
+
   if [ "$start" -eq 0 ]; then
-      [ -n "$verbose" ] && echo "Start marker '$start_marker' not found" >&2
+      [ -n "$verbose" ] && echo "start not found , return ?" >&2
+      # links niet gevonden, dus antwoord is leeg.
       return 1
   fi
-  
-  [ -n "$verbose" ] && echo "first : $first"
-  
-  len="$(echo "$first" | LEN)"
+
+  len="$(LEN "$left")"
   start="$((start+len))"
-  stop="$(echo "$haystack" | INSTR "$3" "$start")"
-  
-  [ -n "$verbose" ] && echo "len : $len"
-  [ -n "$verbose" ] && echo "start : $start"
-  [ -n "$verbose" ] && echo "stop : $stop"
-  
+  stop="$(INSTR "$haystack" "$3" "$start")"
+
   if [ "$stop" -eq 0 ]; then
-    [ -n "$verbose" ] && echo "return 1"
+    [ -n "$verbose" ] && echo "stop not found , return 1" >&2
     return 1
   fi
-  
-  len=$((stop-start))
-  
-  [ -n "$verbose" ] && echo "len : $len"
-  
-  echo "$(echo "$haystack" | MID "$start" "$len")"
-  
-}
- 
-# MAIN 
-args=()
 
-stdin_content=""
-# Check voor pipe input
-if IFS='' read -t 0.01 -r -n 1 eerste_karakter; then
-    # Er is daadwerkelijk data. Lees de rest, voeg de marker toe en knip 'm er weer af. (grab the newline)
-    rest=$(cat; echo "$stopper")
-    stdin_content="${eerste_karakter}${rest}"
-    # Verwijder marker + eventuele newline
-    stdin_content="${stdin_content%$stopper}"
-    stdin_content="${stdin_content%$'\n'}"
-    # we willen "" toch NIET vangen.
-    if [ -n "$stdin_content" ]; then
-      args+=("$stdin_content")
-    fi
- else
-   # pipe or file
-   # bacon (en anderen) openen een pipe intern. beiden (-p en -f ) reageren daarop. (f°ck bacon)
-   if [ -p /dev/stdin ] || [ -f /dev/stdin ] ; then
-     stdin_content=$(cat; echo "$stopper")
-     stdin_content="${stdin_content%$stopper}"
-     stdin_content="${stdin_content%$'\n'}"
-     # we willen "" toch NIET vangen.
-     if [ -n "$stdin_content" ]; then
-       args+=("$stdin_content")
-     fi
-   fi
+  len=$((stop-start))
+
+  result="$(MID "$haystack" "$start" "$len")"
+  ISNULL "$result" && return 2
+  printf "%s" "$result"
+  resulthasdata=1               # EMPTY RULE-sein
+  return 0
+
+}
+
+# --- Stap 1: laat getopt de argumenten normaliseren ---
+PARSED=$(getopt -o hvif: -l help,version,stdin,verbose,file: -n "$MYBASENAME" -- "$@")
+retval="$?"
+if ! OK "$retval" ; then
+    # getopt heeft de foutmelding al op stderr gezet
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
 fi
 
-[ -n "$verbose" ] && echo
-endofoptions=""
-for arg in "$@"; do
-   
-    [ -n "$verbose" ] && echo "arg : $arg"
-    
-    case "$arg" in
-        
+# --- Stap 2: zet de genormaliseerde argumenten terug in $1, $2, ... ---
+eval set -- "$PARSED"
+
+# --- Stap 3: verwerk opties ---
+while true; do
+    case "$1" in
         -h|--help)
-            
-            if [ -z "$endofoptions" ]; then
-              show_usage
-              exit 0
-            fi
-            args+=("$arg")
+            HELP
+            exit 0
             ;;
-        
         -v|--version)
-            if [ -z "$endofoptions" ]; then
-              echo "$VERSION"
-              exit 0
-            fi
-            args+=("$arg")
+            echo "$MYBASENAME $VERSION"
+            exit 0
             ;;
-        
-        --verbose|--debug)
-        
-           if [ -n "$endofoptions" ]; then 
-             args+=("$arg") 
-           fi
-           
-           ;;
-        
-        --dryrun)
-            if [ -z "$endofoptions" ]; then
-              dryrun=1
-            else   
-              args+=("$arg")
-            fi
+        --verbose)
+          verbose="1"
+          shift
             ;;
-            
+
+        -i|--stdin)
+            stdin="1"
+            shift
+            ;;
+
+        -f|--file)
+            filename="$2"
+            ! FILEEXISTS "$filename"  && {
+                echo "$MYBASENAME: $filename does not exist." >&2
+                exit 123
+              }
+           [ ! -r "$filename" ] && {
+                echo "$MYBASENAME: cannot read file: $filename" >&2
+                exit 123
+              }
+            shift 2
+            ;;
+
         --)
-            if [ -z "$endofoptions" ]; then
-              shift
-              endofoptions="1" 
-              endofoptionstoggle="1"
-            else
-              args+=("$arg")
-            fi
+            shift
+            break
             ;;
-                
-    #    -*)
-    #        # what about a megative number ?
-    #        if [ -z "$endofoptions" ]; then
-    #          args+=("$arg")
-    #        else
-    #          echo "$MYBASENAME: Unknown option $arg" >&2
-    #          exit 123
-    #        fi
-    #        ;;
-          
-        *) 
-            args+=("$arg")
+        *)
+            echo "$MYBASENAME: internal error while parsing arguments" >&2
+            exit 123
             ;;
     esac
-    
 done
 
-if [ -n "$verbose" ] ; then
-  echo
-  echo "number of arguments : ${#args[@]}"
-  echo "stdin_content : =>$stdin_content<="
-  for ((abc=0; abc<${#args[@]}; abc++)); do
-    echo "argument $abc : =>${args[$((abc))]}<="
-  done
-  echo
+if ! ISNULL "$stdin" && ! ISNULL "$filename" ; then
+    echo "$MYBASENAME: cannot use both -i/--stdin and -f/--file" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
 fi
 
-if [ "${#args[@]}" -lt "2" ] ; then
-  echo >&2
-  echo "$MYBASENAME:  Too few arguments." >&2
-  echo  >&2
+source=""
+havesource=""
+if ! ISNULL "$stdin" ; then
+  # Capture via de stopper-truc: trailing newline blijft behouden.
+  stopper=$'\x01__END__\x01'
+  source=$(cat; printf '%s' "$stopper")
+  source=${source%"$stopper"}
+  havesource=1
+else
+  if ! ISNULL "$filename" ; then
+     stopper=$'\x01__END__\x01'
+     source=$(cat -- "$filename"; printf '%s' "$stopper")
+     source=${source%"$stopper"}
+     havesource=1
+  fi
+fi
+
+if ! ISNULL "$havesource" ; then
+  # <leftmargin> <rightmargin>
+  if [ $# -gt 2 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    exit 123
+  fi
+  if [ $# -lt 2 ]; then
+    echo "$MYBASENAME: need at least 2 arguments (left and right margins)" >&2
+    exit 123
+  fi
+  leftmargin="$1"
+  rightmargin="$2"
+else
+  if [ $# -gt 3 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  if [ $# -lt 3 ]; then
+  echo "$MYBASENAME: need at least 3 arguments (string left and right margin)" >&2
   exit 123
+  fi
+  source="$1"
+  leftmargin="$2"
+  rightmargin="$3"
 fi
 
-if [ "${#args[@]}" -gt "3" ] ; then
-  echo >&2
-  echo "$MYBASENAME: Too manny arguments." >&2
-  echo  >&2
-  exit 123
-fi
+# EMPTY RULE-sein leeghalen vóór de aanroep
+resulthasdata=""
 
-BETWEEN "${args[@]}"
+BETWEEN "$source" "$leftmargin" "$rightmargin"
+# NB: $? (exit-status van de functie), NIET $! (zie de LEFT NB).
 retval="$?"
-exit "$retval"
+
+# Intern "2" (leeg resultaat) = gewoon geslaagd: exit 0, en het
+# newline-slot hieronder beslist over de decoratie.
+[ "$retval" -eq 2 ] && retval=0
+
+! OK "$retval" && exit "$retval"
+
+# NEWLINE POLICY + EMPTY RULE (template-breed): newline alléén wanneer
+# stdout een terminal is EN er daadwerkelijk data geprint is. Lege
+# resultaten (retval 2-pad) krijgen dus ook op de terminal niets.
+# NB: deze AND-lijst mag rustig "faal-exiten": er volgt nog een
+# expliciete exit 0 (de LEFT NB 2 geldt alleen voor de LAATSTE regel
+# van een FUNCTIE).
+[ -t 1 ] && [ -n "$resulthasdata" ] && echo
+exit 0

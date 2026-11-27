@@ -1,245 +1,417 @@
 #!/bin/bash
 
-VERSION="0.20.17"
+# TEMPLATE-REGEL (besluit bij LEN): pin de locale bovenaan de tool.
+# C.UTF-8 zodat ${#string} en substring-expansies ALTIJD tekens tellen
+# en snijden, in elke omgeving — consistent met de hele familie.
+export LC_ALL=C.UTF-8
+
+# v1.0.1: help-fixes na de eerste suite-run (39/44, ALLE vijf de FAILs
+# waren verwachtings-/helpfouten, de tool zelf goed):
+#   - voorbeeld "Hello world 3 -2" miste de -- (getopt eet het kale
+#     -2): nu "3 -- -2" — hulpvoorbeeld 23
+#   - de overgeërfde fossiel-claim "-- -5 3 -> Hello rld" is
+#     arithmetisch onmogelijk: "wor" (pos 7-9) wegge-RIP-t laat
+#     "Hello ld" achter (8 tekens, niet 9) — hulpvoorbeeld 24, al
+#     fout in fossiel 0.20.17
+
+VERSION="1.0.1"
 MYBASENAME=$(basename "$0")
 
-char1=$'\x01'
-char2=$'\x02'
-char3=$'\x03'
-stopper="${char1}${char2}${char3}${char2}${char1}"
+OK() {
+    [ "$1" = "0" ] && return 0
+    return 1
+}
 
-show_usage() {
+FILEEXISTS()     { [[ -e "$1" ]]; }
+
+ISNULL() {
+    # Check of variabele niet bestaat OF leeg is
+    [ -z "${1}" ]
+}
+
+HELP() {
+    # NB: de heredoc is unquoted (variabelen $MYBASENAME moeten wel
+    # expanden), dus alle DOLLAR-tekens die LETTERLIJK in de help
+    # moeten staan zijn ge-escaped met backslash.
     cat << EOF
 
-Usage: $MYBASENAME <text> <start> [<length>]
+Usage:
+  $MYBASENAME <text> <start> [<length>]
+  echo <text> | $MYBASENAME -i <start> [<length>]
+  $MYBASENAME -f <file> <start> [<length>]
 
-Removes a substring starting at position with given length.
-Returns everything EXCEPT that substring.
-Negative values count from the end.
+Removes a substring from <text> and prints everything EXCEPT it.
+The position is a COORDINATE, not a literal (that is REPLACE's job).
+
+How the removal window works — THE START CHARACTER IS THE ANCHOR:
+  The character at <start> is ALWAYS removed. <length> decides the
+  direction and the count:
+    positive N : the start character plus N-1 characters to its RIGHT
+                 (N characters, beginning at <start>)
+    negative N : the start character plus |N|-1 characters to its LEFT
+                 (|N| characters, ending at <start>)
+    0          : nothing is removed (whole string back, exit 0)
 
 Parameters:
-  text        - The string to modify (can be passed via pipe)
-  start       - Start position (1 = first, -1 = last)
-  length      - Number of characters to remove: (default = 1)
-                 positive = remove characters to the right
-                 negative = remove characters to the left
+  text        - The string to modify. Can be given as the first
+                argument, via a pipe with option -i/--stdin, or from
+                a file with option -f/--file.
+  start       - Start position (1-based):
+                  positive N -> position N from the left (1 = first)
+                  negative N -> position N from the right (-1 = last)
+                  0          -> INVALID (exit 123): counting starts at 1
+  length      - Number of characters to remove (default: 1).
+                  positive -> to the right (see above)
+                  negative -> to the left (see above)
+                  0        -> nothing removed
 
-Examples:
-  $MYBASENAME "blablabla" 2 3        # -> blabla (remove "lab" from pos 2)
-  $MYBASENAME "blablabla" -2 -3      # -> labla (remove "abl" from pos -2 to left)
-  $MYBASENAME "Hello world" 4 5      # -> Helrld (remove "lo wo")
-  $MYBASENAME "Hello world" -5 3     # -> Hello rld (remove "wor")
-  $MYBASENAME "Hello world" 3 -2     # -> Helloworld (remove "ll")
+Output and exit codes:
+  Result          : the string with the window removed, exit 0
+  Start out of    : nothing removable there: the WHOLE string back,
+  range             exit 0 (clamp semantics, like LEFT: asking beyond
+                    the end is not an error)
+  Empty result    : no output, exit 0 (empty rule: silent) — the
+                    window covered everything
+  Usage error     : error on stderr, exit 123 (non-integer start or
+                    length, start = 0)
 
 Options:
-  -h, --help           Show this help message
-  -v, --version        Show version information
-  
-  in case you want --help, --version or -- itself as an argument:
-  --                   End of options 
-          
-;°)
-  
+  -h, --help         Show this help message
+  -v, --version      Show version information
+  --verbose          Show some verbose information (to stderr)
+  -i, --stdin        Take <text> from stdin.
+  -f, --file <file>  Take <text> from <file>.
+  --                 End of options: everything AFTER it is taken
+                     literally (no option processing).
+
+Argument conventions:
+  Without -i/-f :  <text> <start> [<length>]
+  With    -i    :  <start> [<length>]   (text comes from stdin)
+  With    -f    :  <start> [<length>]   (text comes from file)
+
+  -i and -f are mutually exclusive.
+
+IMPORTANT — negative start/length start with a minus sign:
+  getopt treats every argument that starts with "-" as an option, so
+  a negative <start> or <length> must be protected by putting --
+  BEFORE the FIRST of them:
+
+  $MYBASENAME "Hello world" -- -5 3    # correct: -- protects -5
+  $MYBASENAME "blablabla" -- -2 -3     # correct: -- protects BOTH
+  $MYBASENAME "Hello world" 3 -- -2    # correct: -- protects the -2
+                                       #    (mid-argument negativeness!)
+  $MYBASENAME "Hello world" -5 3       # ERROR: "-5" parsed as option!
+  $MYBASENAME "Hello world" 3 -2      # ERROR: "-2" parsed as option!
+
+  Rule of thumb: place -- directly in front of the FIRST argument
+  that starts with a minus sign.
+
+Examples (verified against the engine):
+  $MYBASENAME "blablabla" 2 3        # -> blabla  (window: "lab", pos 2-4)
+  $MYBASENAME "blablabla" -- -2 -3   # -> blabla  (window: "abl", 3 chars
+                                      #    ending at pos -2)
+  $MYBASENAME "Hello world" 4 5      # -> Helrld  (window: "lo wo")
+  $MYBASENAME "Hello world" -- -5 3  # -> Hello ld (window: "wor": "Hello "
+                                      #    + "ld" — 8 of 11 chars)
+  $MYBASENAME "Hello world" 3 -- -2  # -> Hlo world (window: "el" — 2 chars
+                                      #    ending at pos 3: the FIRST l of
+                                      #    Hello is the anchor)
+  $MYBASENAME "Hello world" 6        # -> Helloworld (default length 1:
+                                      #    removes the space)
+  $MYBASENAME "Hello world" 4 0      # -> Hello world (0 removes nothing)
+  $MYBASENAME "Hello world" 99 3     # -> Hello world (out of range =
+                                      #    nothing removable, no error)
+  $MYBASENAME "abc" 1 3             # -> (no output, exit 0 — everything
+                                      #    was removed)
+  echo "Hello world" | $MYBASENAME -i 4 5   # -> Helrld
+
+Relationship to the family — the coordinate triangle:
+  MID    extracts BY COORDINATE   (keeps the window)
+  $MYBASENAME   removes  BY COORDINATE   (drops the window)
+  REPLACE substitutes BY LITERAL   (swaps content)
+  RIP is the photographic negative of MID: same coordinate math,
+  complementary assembly — MID cuts the window out, RIP glues the
+  two flanks (before + after) back together.
+
+Notes:
+  - Positions are characters, not bytes (locale pinned: C.UTF-8).
+  - Out-of-range clamps, never errors: a start beyond the string, a
+    window running past the end (or before the beginning) is simply
+    truncated to what is there. Asking for more than exists removes
+    what exists — like LEFT returning the whole string when N >
+    length.
+  - A trailing newline coming from stdin or a file is DATA: it is a
+    character like any other, addressable and removable — "RIP -f
+    file 12" on a "world<newline>" file removes the newline alone.
+  - NEWLINE POLICY (template-wide): a trailing newline is printed
+    only when stdout is a terminal (like grep/ls). Pipes, command
+    substitutions and files always receive raw data — so
+    "$MYBASENAME ... | LEN -i" counts the result alone.
+  - EMPTY RULE (template-wide): an empty-but-legal result prints
+    NOTHING — not even the bare newline on a terminal. Decoration
+    only ever accompanies real data.
+  - With --verbose, diagnostic information goes to stderr, so stdout
+    stays clean and can be captured or piped.
+  - -f reads the file and writes to stdout; the file is not modified.
+  - The file must exist and be readable.
+
 EOF
 }
 
-# check only voor verbose & debug first.
-verbose=""
-debug=""
-for arg in "$@"; do
-    [ "$arg" = "--" ] && break
-    [ "$arg" = "--verbose" ] && verbose=1
-    [ "$arg" = "--debug" ] && set -x
-done
-
-if [ -n "$verbose" ] ; then
-  echo
-  echo "$MYBASENAME"
-  echo
-  echo "All arguments one by one:"
-  abc=1
-  for arg in "$@"; do
-    echo "$abc : $arg"
-    ((abc ++))
-  done
-fi  
-
 RIP() {
+
+    # Verwijder een venster uit de string; print alles BEHALVE dat
+    # venster. Complement van MID (zelfde coördinaten, omgekeerde
+    # assemblage: MID snijdt het venster uit, RIP lijmt de flanken).
+    #
+    # NB 1: HET STARTTEKEN IS HET ANKER — het wordt ALTIJD verwijderd.
+    # length bepaalt alleen richting+telling:
+    #   positief N: venster = [start, start+N)      (naar rechts)
+    #   negatief N: venster = [start+N+1, start+1)  (naar links)
+    #   0:          niets verwijderen (hele string terug)
+    # NB 2: out-of-range is een CLAMP, geen fout (fossiel-gedrag
+    # bewaard): start voorbij de string -> niets verwijderbaar ->
+    # hele string terug, exit 0.
+    # NB 3: start = 0 is GEBRUIKERSFOUT (123). De fossiel deed hier
+    # stil return 1 — geen output, geen uitleg. 1-based tellen
+    # begint bij 1 (zie TOKEN's n=0-les).
+    # NB 4: output via printf ZONDER newline (de fossiel gebruikte
+    # echo en printte daarmee zijn eigen terminal-newline); de
+    # newline-regel is de verantwoordelijkheid van de main.
+    # NB 5: leeg resultaat is LEGAAL (exit 0): empty rule via
+    # resulthasdata (NIET local — het is een sein aan de main).
+
     local string="$1"
     local start="$2"
     local length="${3:-1}"
     local len=${#string}
     local result=""
-    
-    # Validatie
+
+    # Validatie: start en length moeten integers zijn
     if [[ ! "$start" =~ ^-?[0-9]+$ ]] || [[ ! "$length" =~ ^-?[0-9]+$ ]]; then
         echo "$MYBASENAME: start and length must be integers" >&2
         return 123
     fi
-    
+
+    # start = 0: ongeldig adres (1-based), zie NB 3
+    if [ "$start" -eq 0 ]; then
+        echo "$MYBASENAME: start must not be 0 (counting starts at 1)" >&2
+        return 123
+    fi
+
     # Converteer start naar 0-based index
+    local idx
     if [ "$start" -gt 0 ]; then
-        start=$((start - 1))
-    elif [ "$start" -lt 0 ]; then
-        start=$((len + start))
+        idx=$((start - 1))
     else
-        # start == 0 is invalid (1-based counting starts at 1)
-        return 1
+        idx=$((len + start))
     fi
-    
-    # Check of start binnen bereik is
-    if [ "$start" -lt 0 ] || [ "$start" -ge "$len" ]; then
-        echo "$string"  # Buiten bereik, niets te verwijderen
-        return
+
+    [ -n "$verbose" ] && echo "idx : $idx" >&2
+
+    # Out-of-range: niets verwijderbaar -> hele string terug (NB 2)
+    if [ "$idx" -lt 0 ] || [ "$idx" -ge "$len" ]; then
+        [ -n "$verbose" ] && echo "start buiten bereik: niets verwijderd." >&2
+        if ! ISNULL "$string" ; then
+            printf "%s" "$string"
+            resulthasdata=1
+        fi
+        return 0
     fi
-    
-    # Bereken te verwijderen segment
-    local remove_start="$start"
+
+    # Bereken het te verwijderen segment (NB 1)
+    local remove_start="$idx"
     local remove_end
-    
+
     if [ "$length" -gt 0 ]; then
-        # Positieve lengte: verwijder naar rechts
-        remove_end=$((start + length))
+        # Positieve lengte: naar rechts
+        remove_end=$((idx + length))
     elif [ "$length" -lt 0 ]; then
-        # Negatieve lengte: verwijder naar links
-        remove_start=$((start + length + 1))
-        remove_end=$((start + 1))
+        # Negatieve lengte: naar links, eindigend OP het anker
+        remove_start=$((idx + length + 1))
+        remove_end=$((idx + 1))
     else
         # length == 0: niets verwijderen
-        echo "$string"
-        return
+        [ -n "$verbose" ] && echo "length 0: niets verwijderd." >&2
+        if ! ISNULL "$string" ; then
+            printf "%s" "$string"
+            resulthasdata=1
+        fi
+        return 0
     fi
-    
-    # Zorg dat remove_start en remove_end binnen bereik blijven
+
+    # Clamp het venster op de string (NB 2)
     [ "$remove_start" -lt 0 ] && remove_start=0
     [ "$remove_end" -gt "$len" ] && remove_end=$len
-    
-    # Bouw resultaat: deel VOOR remove_start + deel NA remove_end
+
+    [ -n "$verbose" ] && echo "venster: [$remove_start,$remove_end) = '${string:$remove_start:$((remove_end-remove_start))}'" >&2
+
+    # Assemblage: flank vóór + flank ná (het complement van MID)
     if [ "$remove_start" -gt 0 ]; then
         result+="${string:0:$remove_start}"
     fi
-    
     if [ "$remove_end" -lt "$len" ]; then
         result+="${string:$remove_end}"
     fi
-    
-    # Alleen output als resultaat niet leeg is
-    if [ -n "$result" ]; then
-        echo "$result"
+
+    if ! ISNULL "$result" ; then
+        printf "%s" "$result"
+        resulthasdata=1               # EMPTY RULE-sein
+    else
+        [ -n "$verbose" ] && echo "resultaat leeg: stil (empty rule)." >&2
     fi
+
+    return 0
+
 }
 
-# MAIN 
-args=()
-
-#
-stdin_content=""
-# Check voor pipe input
-if IFS='' read -t 0.01 -r -n 1 eerste_karakter; then
-    # Er is daadwerkelijk data. Lees de rest, voeg de marker toe en knip 'm er weer af. (grab the newline)
-    rest=$(cat; echo "$stopper")
-    stdin_content="${eerste_karakter}${rest}"
-    # Verwijder marker + eventuele newline
-    stdin_content="${stdin_content%$stopper}"
-    stdin_content="${stdin_content%$'\n'}"
-    # we willen "" toch NIET vangen.
-    if [ -n "$stdin_content" ]; then
-      args+=("$stdin_content")
-    fi
- else
-   # pipe or file
-   # bacon (en anderen) openen een pipe intern. beiden (-p en -f ) reageren daarop. (f°ck bacon)
-   if [ -p /dev/stdin ] || [ -f /dev/stdin ] ; then
-     stdin_content=$(cat; echo "$stopper")
-     stdin_content="${stdin_content%$stopper}"
-     stdin_content="${stdin_content%$'\n'}"
-     # we willen "" toch NIET vangen.
-     if [ -n "$stdin_content" ]; then
-       args+=("$stdin_content")
-     fi
-   fi
+# --- Stap 1: laat getopt de argumenten normaliseren ---
+PARSED=$(getopt -o hvif: -l help,version,stdin,verbose,file: -n "$MYBASENAME" -- "$@")
+retval="$?"
+if ! OK "$retval" ; then
+    # getopt heeft de foutmelding al op stderr gezet
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
 fi
 
-[ -n "$verbose" ] && echo
-endofoptions=""
-for arg in "$@"; do
-   
-    [ -n "$verbose" ] && echo "arg : $arg"
-    
-    case "$arg" in
-        
+# --- Stap 2: zet de genormaliseerde argumenten terug in $1, $2, ... ---
+eval set -- "$PARSED"
+
+# --- Stap 3: verwerk opties ---
+while true; do
+    case "$1" in
         -h|--help)
-            
-            if [ -z "$endofoptions" ]; then
-              show_usage
-              exit 0
-            fi
-            args+=("$arg")
+            HELP
+            exit 0
             ;;
-        
         -v|--version)
-            if [ -z "$endofoptions" ]; then
-              echo "$VERSION"
-              exit 0
-            fi
-            args+=("$arg")
+            echo "$MYBASENAME $VERSION"
+            exit 0
             ;;
-        
-        --verbose|--debug)
-        
-           if [ -n "$endofoptions" ]; then 
-             args+=("$arg") 
-           fi
-           
-           ;;
-        
-        --dryrun)
-            if [ -z "$endofoptions" ]; then
-              dryrun=1
-            else   
-              args+=("$arg")
-            fi
+        --verbose)
+          verbose="1"
+          shift
             ;;
-            
+
+        -i|--stdin)
+            stdin="1"
+            shift
+            ;;
+
+        -f|--file)
+            filename="$2"
+            ! FILEEXISTS "$filename"  && {
+                echo "$MYBASENAME: $filename does not exist." >&2
+                exit 123
+              }
+           [ ! -r "$filename" ] && {
+                echo "$MYBASENAME: cannot read file: $filename" >&2
+                exit 123
+              }
+            shift 2
+            ;;
+
         --)
-            if [ -z "$endofoptions" ]; then
-              shift
-              endofoptions="1" 
-              endofoptionstoggle="1"
-            else
-              args+=("$arg")
-            fi
+            shift
+            break
             ;;
-                
-    #    -*)
-    #        # what about a megative number ?
-    #        if [ -z "$endofoptions" ]; then
-    #          args+=("$arg")
-    #        else
-    #          echo "$MYBASENAME: Unknown option $arg" >&2
-    #          exit 123
-    #        fi
-    #        ;;
-          
-        *) 
-            args+=("$arg")
+        *)
+            echo "$MYBASENAME: internal error while parsing arguments" >&2
+            exit 123
             ;;
     esac
-    
 done
 
-# Valideer aantal argumenten
-if [ "${#args[@]}" -lt 2 ]; then
-    echo "$MYBASENAME: Need text, start position, and optionally length" >&2
-    # show_usage
-    exit 1
+if ! ISNULL "$stdin" && ! ISNULL "$filename" ; then
+    echo "$MYBASENAME: cannot use both -i/--stdin and -f/--file" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
 fi
 
-if [ "${#args[@]}" -gt 3 ]; then
-    echo "$MYBASENAME: Too many arguments" >&2
-    # show_usage
-    exit 1
+source=""
+havesource=""
+if ! ISNULL "$stdin" ; then
+  # Capture via de stopper-truc: trailing newline blijft behouden (DATA).
+  stopper=$'\x01__END__\x01'
+  source=$(cat; printf '%s' "$stopper")
+  source=${source%"$stopper"}
+  havesource=1
+else
+  if ! ISNULL "$filename" ; then
+     stopper=$'\x01__END__\x01'
+     source=$(cat -- "$filename"; printf '%s' "$stopper")
+     source=${source%"$stopper"}
+     havesource=1
+  fi
 fi
 
-RIP "${args[@]}"
-exit $?
+[ -n "$verbose" ] && echo >&2
+[ -n "$verbose" ] && echo "\$# : $#" >&2
+[ -n "$verbose" ] && echo "havesource : $havesource" >&2
+
+if ! ISNULL "$havesource" ; then
+  # <start> [<length>]
+  if [ $# -gt 2 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  if [ $# -lt 1 ]; then
+    echo "$MYBASENAME: need at least 1 argument (start)" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  start="$1"
+  if [ $# = 2 ]; then
+    length="$2"
+  else
+    length="1"
+  fi
+else
+  # <text> <start> [<length>]
+  if [ $# -gt 3 ]; then
+    echo "$MYBASENAME: too many arguments" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  if [ $# -lt 2 ]; then
+    echo "$MYBASENAME: need at least 2 arguments (text, start)" >&2
+    echo "Try '$MYBASENAME --help' for more information." >&2
+    exit 123
+  fi
+  source="$1"
+  start="$2"
+  if [ $# = 3 ]; then
+    length="$3"
+  else
+    length="1"
+  fi
+fi
+
+[ -n "$verbose" ] && {
+  echo >&2
+  echo "source : $source" >&2
+  echo "start : $start" >&2
+  echo "length : $length" >&2
+}
+
+# EMPTY RULE-sein leeghalen vóór de aanroep
+resulthasdata=""
+
+RIP "$source" "$start" "$length"
+# NB: $? (exit-status van de functie), NIET $! (PID van het laatste
+# achtergrondproces). Een $! hier geeft "numeric argument required"
+# bij het afsluitende exit en maakt elke exit-code 2 (zie de LEFT NB).
+retval="$?"
+
+# retval 123 enz. = echte fout: niets extra's, direct doorgooien.
+! OK "$retval" && exit "$retval"
+
+# NEWLINE POLICY + EMPTY RULE (template-breed): newline alléén wanneer
+# stdout een terminal is EN er daadwerkelijk data geprint is. Een leeg
+# (maar legaal) resultaat krijgt dus ook op de terminal niets.
+# NB: deze AND-lijst mag rustig "faal-exiten": er volgt nog een
+# expliciete exit 0 (de LEFT NB 2 geldt alleen voor de LAATSTE regel
+# van een FUNCTIE).
+[ -t 1 ] && [ -n "$resulthasdata" ] && echo
+exit 0
