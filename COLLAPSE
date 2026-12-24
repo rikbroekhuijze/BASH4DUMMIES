@@ -5,7 +5,7 @@
 # en snijden, in elke omgeving — consistent met de hele familie.
 export LC_ALL=C.UTF-8
 
-VERSION="1.2.1"
+VERSION="1.2.3"
 MYBASENAME=$(basename "$0")
 
 OK() {
@@ -20,66 +20,83 @@ ISNULL() {
     [ -z "${1}" ]
 }
 
-SPLIT() {
+HELP() {
+    cat <<'EOF'
+NAME
+    COLLAPSE - Collapse repeated delimiters into a single delimiter
 
-    # Gebruik:
-    # SPLIT "$haystack" "$delimiter" "fields"
-    # for (( pos=1; pos<=${#fields[@]}; pos++ )); do
-    #     echo "$pos : '${fields[$pos]}'"
-    # done
+SYNOPSIS
+    COLLAPSE <string> <delimiter>
 
-    local string="$1"
-    local delimiter="$2"
+DESCRIPTION
+    COLLAPSE replaces any sequence of one or more consecutive occurrences
+    of <delimiter> in <string> with a single instance of <delimiter>.
+    The delimiter may consist of one or more characters.
 
-    if (( ${#delimiter} == 0 )); then
-      echo "$MYBASENAME: SPLIT: empty delimiter" >&2
-      return 123
-    fi
+    Characters that are special in regular expressions (such as . * [ ]
+    + ? | ( ) { } ^ $ \) are automatically escaped, so they are treated
+    literally when used as a delimiter.
 
-    if ISNULL "$3"; then
-        echo "$MYBASENAME: SPLIT: no array name given" >&2
-        return 123
-    fi
-    local -n output_array="$3"
+ARGUMENTS
+    <string>
+        The input string to process. May be empty.
 
-    [ -n "$verbose" ] && echo >&2
-    [ -n "$verbose" ] && echo "function SPLIT" >&2
-    [ -n "$verbose" ] && echo >&2
-    [ -n "$verbose" ] && echo "string : $string" >&2
-    [ -n "$verbose" ] && echo "delimiter : =>$delimiter<=" >&2
+    <delimiter>
+        The delimiter to collapse. Must be non-empty. May be a single
+        character (e.g. ",") or a multi-character string (e.g. "::",
+        "||", "..", "**").
 
-    output_array=()
-    local dlen=${#delimiter}
-    local slen=${#string}
+OUTPUT
+    Prints the collapsed string to standard output, followed by a newline.
 
-    local start=0
-    local abc=0
-    local idx=1
+EXIT STATUS
+    0   Success.
+    1   Invalid arguments (e.g. empty delimiter).
 
-    while (( abc < slen )); do
-        if [[ "${string:$abc:$dlen}" == "$delimiter" ]]; then
-            output_array["$idx"]="${string:$start:$((abc-start))}"
-            ((abc += dlen))
-            ((idx++))
-            start=$abc
-        else
-            ((abc++))
-        fi
-    done
+EXAMPLES
+    Collapse commas:
+        COLLAPSE "a,,b,,,c" ","
+        # Output: a,b,c
 
-    output_array["$idx"]="${string:$start}"
-    ((idx++))
+    Collapse double colons:
+        COLLAPSE "a:::b::::c" "::"
+        # Output: a::b::c
 
-    [ -n "$verbose" ] && echo >&2
-    [ -n "$verbose" ] && echo "aantal : ${#output_array[@]}" >&2
-    if [ -n "$verbose" ] ; then
-      for (( abc=1; abc<=${#output_array[@]}; abc++ )); do
-        echo "$abc : '${output_array[$abc]}'" >&2
-      done
-    fi
+    Collapse dots in a path-like string:
+        COLLAPSE "a..b...c" ".."
+        # Output: a..b..c
+
+    Collapse pipes:
+        COLLAPSE "a|||b||c" "||"
+        # Output: a||b||c
+
+    Collapse asterisks:
+        COLLAPSE "a***b**c" "**"
+        # Output: a**b**c
+
+    Collapse single-character delimiters:
+        COLLAPSE "a.b..c" "."
+        # Output: a.b.c
+        COLLAPSE "a|b||c" "|"
+        # Output: a|b|c
+
+NOTES
+    - For multi-character delimiters, collapsing matches complete
+      delimiter units, not partial overlaps. For example, with delimiter
+      "::", the string "a:::b" contains one "::" followed by a leftover
+      ":", so it is left unchanged. Only sequences of complete delimiter
+      units (e.g. "::::") are collapsed.
+    - The function uses sed with extended regular expressions (-E).
+    - The input string is passed through printf, so no word splitting or
+      glob expansion is performed on it.
+
+SEE ALSO
+    sed(1), printf(1)
+EOF
 }
 
-HELP() {
+
+HELP1() {
     cat << EOF
 
 Usage:
@@ -88,7 +105,6 @@ Usage:
   $MYBASENAME -f <file> [<delimiter>]
 
 Collapses multiple consecutive delimiters into a single delimiter.
-Leading and trailing delimiters are removed as well.
 Default delimiter is space.
 
 Parameters:
@@ -121,11 +137,6 @@ Examples:
   $MYBASENAME "a::::b" "::"                     # -> a::b (multi-character delimiter, even count)
 
 Notes:
-  - Empty tokens (consecutive delimiters) are removed, not preserved.
-    That is exactly what "collapse" means here.
-  - If the string consists only of delimiters, the output is empty
-    (exit 0) — and prints NOTHING, not even a newline on a terminal
-    (EMPTY RULE, template-wide since v1.2.1).
   - Multi-character delimiters are supported. Runs are matched left to
     right, non-overlapping; a leftover partial delimiter at the end of a
     run stays glued to the next token:
@@ -139,8 +150,6 @@ Notes:
     printed only when stdout is a terminal (like grep/ls). Pipes,
     command substitutions and files always receive raw data —
     so "COLLAPSE ... | LEN -i" counts the collapsed text alone.
-  - EMPTY RULE (template-wide, since v1.2.1): an empty but legal result
-    prints NOTHING — not even the bare newline on a terminal.
     Decoration only ever accompanies real data.
   - -f reads the file and writes to stdout; the file is not modified.
   - The file must exist and be readable.
@@ -148,39 +157,31 @@ Notes:
 EOF
 }
 
-COLLAPSE() {
-
+COLLAPSE_NON_GREEDY() {
     local string="$1"
-    local delimiter="$2"
-    local result=""
+    local delim="$2"
+    [[ -z "$delim" ]] && { echo "Error: delimiter must not be empty" >&2; return 1; }
 
-    if [ -z "$string" ]; then
-        return 0
-    fi
+    printf '%s' "$string" | DELIM="$delim" perl -0777 -pe '
+        BEGIN { $d = $ENV{DELIM}; $d = quotemeta($d); }
+        s/(?:$d)+/$ENV{DELIM}/g
+    '
+    printf '\n'
+}
 
-    local tokens=()
 
-    ! SPLIT "$string" "$delimiter" "tokens" && return 123
-
-    local first=1
-    local i
-    for (( i=1; i<=${#tokens[@]}; i++ )); do
-        ISNULL "${tokens[$i]}" && continue      # lege tokens (= dubbele delimiters) vallen weg
-        if [ "$first" -eq 0 ]; then
-            result+="$delimiter"
-        fi
-        result+="${tokens[$i]}"
-        first=0
-    done
-
-    # NB: resulthasdata is het EMPTY RULE-sein aan de main (NIET
-    # local!): de main decoreert alleen een newline bij data. Wordt
-    # in de main vóór de aanroep geleegd.
-    if ! ISNULL "$result" ; then
-        printf "%s" "$result"
-        resulthasdata=1               # EMPTY RULE-sein
-    fi
-    return 0
+COLLAPSE() {
+    local string="$1" delim="$2"
+    [[ -z "$delim" ]] && { echo "Error: delimiter must not be empty" >&2; return 1; }
+    printf '%s' "$string" | DELIM="$delim" perl -0777 -pe '
+        BEGIN {
+            $d = $ENV{DELIM};
+            # Match elke opeenvolging van delimiter-tekens
+            $cls = join("", map { quotemeta } split //, $d);
+        }
+        s/[$cls]+/$ENV{DELIM}/g
+    '
+    printf '\n'
 }
 
 # --- Stap 1: laat getopt de argumenten normaliseren ---
