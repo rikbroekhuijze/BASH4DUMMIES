@@ -212,7 +212,6 @@ ISTOKEN() {
     
       if [ "${fields[$abc]}" = "$token" ]; then
         if Z "$silent" ; then
-          :
            echo  "$abc"
            return 0
         fi
