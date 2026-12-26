@@ -1,130 +1,174 @@
 #!/bin/bash
 
-VERSION="0.20.20"
-MYBASENAME=$(basename "$0")
+export LC_ALL=C.UTF-8
 
-char1=$'\x01'
-char2=$'\x02'
-char3=$'\x03'
-stopper="${char1}${char2}${char3}${char2}${char1}"
+VERSION="1.0"
+SCRIPTNAME=$(basename "$0")
 
-all=0
-endofoptions="0"
-
-show_usage() {
+HELP() {
     cat << EOF
 
-Usage: $MYBASENAME <string> <token> [<delimiter>] [<position>]
+Usage: $SCRIPTNAME <text> <token> [<delimiter>] [<position>]
 
 Verifies if a token occurs in a delimited string, optionally starting from <position>.
 print the index of the found token
 Returns 0 (true) if found, 1 (false) if not.
 
 Parameters:
-  string      - The string to search in (can be passed via pipe)
-  token       - The token to look for
-  delimiter   - Optional: character(s) that separate tokens (default: space)
-  position    - Optional: if given, checks if token is at exact position (1-based)
+  text      - The string to search in (can be passed via pipe)
+  token     - The token to look for
+  delimiter - Optional: character(s) that separate tokens (default: space)
+  position  - Optional: if given, starts checking from position.
 
-Examples:
-  $MYBASENAME "one two three" "two"              # -> 2 : true (0)
-  $MYBASENAME "one two three" "four"             # -> false (1)
-  $MYBASENAME "a,b,c,d,a,b,c,d" "c" ','          # -> 3
-  $MYBASENAME "a,b,c,d,a,b,c,d" "c" ','  3       # -> 3
-  $MYBASENAME "a,b,c,d,a,b,c,d" "c" ','  4       # -> 7
-  echo "one two three" | $MYBASENAME "two"       # -> 2
+How counting works:
+  - The text is split on every occurrence of <delimiter>, left to right,
+    non-overlapping.
+  - Empty tokens are counted.
+  - An empty text counts as 0 tokens. (The split engine itself would
+    produce one empty field for an empty string — that field "exists"
+    but carries no data, and the count of tokens is 0. TOKEN, the
+    address tool, DOES see that empty field 1. Same engine, different
+    contract: counting fields is not the same as addressing them.)
+
+Output and exit codes:
+  If a token is found, exit 0.
+  In all other occurences , exit 1.
+  Usage error : error on stderr, exit 123
 
 Options:
-  -h, --help           Show this help message
-  -v, --version        Show version information
-  
-  in case you want --help, --version or -- itself as an argument:
-  --                   End of options 
-          
+  -h, --help         Show this help message
+  -v, --version      Show version information
+  --verbose          Show some verbose information (to stderr)
+  -s, --silent        Does not print the response to stdout.
+  -i, --stdin        Read <text> from stdin.
+  -f, --file <file>  Read <text> from <file>.
+  --                 End of options
+
+Argument conventions:
+  Without -i/-f :  <text> [<delimiter>]
+  With    -i    :  [<delimiter>]        (text comes from stdin)
+  With    -f    :  [<delimiter>]        (text comes from file)
+
+  -i and -f are mutually exclusive.
+
+Examples:
+  $SCRIPTNAME "one two three one two three" "three"                 # -> 3
+  # an empty field counts
+  $SCRIPTNAME "one  two  three one two three" "three"               # -> 5
+  # don't forget delimiter
+  $SCRIPTNAME "one two three one two three" "three" " " 3           # -> 3
+  # empty delimiter defaults to space
+  $SCRIPTNAME "one two three one two three" "three" "" 4            # -> 6
+  echo "one two three one two three" | $SCRIPTNAME -i "three" "" 4  # -> 6
+
+Multiline:
+$SCRIPTNAME $'one\ntwo\nthree' "three" $'\n'      # -> 3
+
+Notes:
+  - The output is a single number on stdout.
+  - Empty tokens are preserved and counted.
+  - The delimiter is matched literally, left to right, non-overlapping.
+  - Multi-character delimiters are supported (e.g. "::", "bla", \$'\\n').
+  - Capturing for arithmetic: n=\$($SCRIPTNAME ...) strips the
+    (terminal-only) newline automatically, so [ "\$n" -gt 3 ] works
+    safely.
+  - NEWLINE POLICY (template-wide): a trailing newline is printed
+    only when stdout is a terminal (like grep/ls). Pipes, command
+    substitutions and files always receive raw data — so
+    "$SCRIPTNAME ... | LEN -i" counts the number alone.
+  - -f reads the file; the file is not modified.
+  - The file must exist and be readable.
+
 ;°)
     
 EOF
 }
 
-# check only voor verbose & debug first.
-verbose=""
-debug=""
-for arg in "$@"; do
-    [ "$arg" = "--" ] && break
-    [ "$arg" = "--verbose" ] && verbose=1
-    [ "$arg" = "--debug" ] && set -x
-done
+OK() {
+    [ "$1" = "0" ] && return 0
+    return 1
+}
 
-if [ -n "$verbose" ] ; then
-  echo
-  echo "$MYBASENAME"
-  echo
-  echo "All arguments one by one:"
-  abc=1
-  for arg in "$@"; do
-    echo "$abc : $arg"
-    ((abc ++))
-  done
-fi  
+ISEMPTY() {
+    # Check of variabele niet bestaat OF leeg is
+    [ -z "${1}" ]
+}
 
-MAPFILE() {
-    
-    # Gebruik:
-    # haystack="-1--test-3-"
-    # delimiter="--"
-    # MAPFILE "$haystack" "$delimiter" "fields" 
-    # for (( i=0; i<${#fields[@]}; i++ )); do
-    #     echo "$i : '${fields[$i]}'"
-    # done
-    
-    # Check of er een array naam is meegegeven
-    if [[ -z "$3" ]]; then
-        echo "MYBASENAME: $MYBASENAME in function ${0##*/}: No array name given." >&2
-        exit 123
-    fi
-    
+Z() {
+    # Check of variabele niet bestaat OF leeg is
+    [ -z "${1}" ]
+}
+
+N() {
+    # Check of variabele bestaat EN niet leeg is
+    [ -n "${1}" ]
+}
+
+SPLIT() {
+
+    # Array-vuller (in CHANGE heette hij vroeger MAPFILE; de
+    # template-naam is SPLIT). Vult output_array 1-based; LEEGE tokens
+    # worden bewaard (dat is juist de kern van TOKEN/AMOUNT: "_a,,b"
+    # heeft een leeg veld 2).
+    #
+    # NB: voor een LEGE string levert SPLIT altijd precies EEN (leeg)
+    # veld — veld 1 "bestaat" dan. AMOUNT wil voor lege tekst 0
+    # tokens tellen en handelt dat dus vóór de split af (zie de
+    # AMOUNT-functie).
+    # nee een LEEGE delimiter wordt LEN
+    # NB: een LEEGE delimiter wijst SPLIT zelf af (123) — maar AMOUNT
+    # bereikt die tak nooit: de "${2:- }"-fallback (en de main-default)
+    # vervangen "" allang door de default spatie. Zie de AMOUNT NB 3.
+
     local string="$1"
     local delimiter="$2"
-    local -n output_array="$3"  # nameref naar array
-    
-    [ -n "$debug" ] && echo 
-    [ -n "$debug" ] && echo "function MAPFILE"
-    [ -n "$debug" ] && echo 
-    [ -n "$debug" ] && echo "string : $string"
-    [ -n "$debug" ] && echo "delimiter : =>$delimiter<="
-    [ -n "$debug" ] && echo "output_array : $output_array"
-    
+
+    if (( ${#delimiter} == 0 )); then
+      echo "$SCRIPTNAME: SPLIT: empty delimiter" >&2
+      return 123
+    fi
+
+    if ISEMPTY "$3"; then
+        echo "$SCRIPTNAME: SPLIT: no array name given" >&2
+        return 123
+    fi
+    local -n output_array="$3"
+
+    N "$verbose" && echo >&2
+    N "$verbose" && echo "function SPLIT" >&2
+    N "$verbose" && echo >&2
+    N "$verbose" && echo "string : $string" >&2
+    N "$verbose" && echo "delimiter : =>$delimiter<=" >&2
+
     output_array=()
-    local current=""
-    local abc=0
     local dlen=${#delimiter}
     local slen=${#string}
-    local bcd=1  # start op index 1
-    
-    while [[ $abc -lt $slen ]]; do
-        # Check if we have delimiter at position i
+
+    local start=0
+    local abc=0
+    local idx=1
+
+    while (( abc < slen )); do
         if [[ "${string:$abc:$dlen}" == "$delimiter" ]]; then
-            output_array["$bcd"]="$current"
-            current=""
+            output_array["$idx"]="${string:$start:$((abc-start))}"
             ((abc += dlen))
-            ((bcd++))
+            ((idx++))
+            start=$abc
         else
-            current+="${string:$abc:1}"
             ((abc++))
         fi
     done
 
-    output_array["$bcd"]="$current"
-    ((bcd++))
-    
-    [ -n "$debug" ] && echo 
-    [ -n "$debug" ] && echo "aantal : ${#output_array[@]}" 
-    if [ -n "$debug" ] ; then
+    output_array["$idx"]="${string:$start}"
+    ((idx++))
+
+    N "$verbose" && echo >&2
+    N "$verbose" && echo "aantal : ${#output_array[@]}" >&2
+    if N "$verbose" ; then
       for (( abc=1; abc<=${#output_array[@]}; abc++ )); do
-        echo "$abc : '${output_array[$abc]}'"
+        echo "$abc : '${output_array[$abc]}'" >&2
       done
     fi
-   
 }
 
 ISTOKEN() {
@@ -135,11 +179,11 @@ ISTOKEN() {
     local startposition="${4:-1}"
     local tokens=()
     
-    [ -n "$debug" ] && echo
-    [ -n "$debug" ] && echo "function ISTOKEN"
-    [ -n "$debug" ] && echo
+    N "$verbose"  && echo
+    N "$verbose" && echo "function ISTOKEN"
+    N "$verbose" && echo
     
-    if  [[ "$debug" = "1" ]]; then
+    if  N "$verbose"; then
       echo "haystack : =>$haystack<="
       echo "token : =>$token<="
       echo "delimiter : =>$delimiter<="
@@ -147,7 +191,7 @@ ISTOKEN() {
     fi
 
     # Validatie
-    if [ -z "$haystack" ] || [ -z "$token" ]; then
+    if Z "$haystack"  || Z "$token" ; then
         return 1
     fi
 
@@ -157,19 +201,21 @@ ISTOKEN() {
     fi
 
     if [[ "$startposition" = "0" ]]; then
-      all="1"
       startposition="1"
     fi
 
     # Split op delimiter 
-    MAPFILE "$haystack" "$delimiter" "fields"
+    SPLIT "$haystack" "$delimiter" "fields"
        
     # zoek in alle tokens
     for ((abc="$startposition"; abc<=${#fields[@]}; abc++)); do
     
       if [ "${fields[$abc]}" = "$token" ]; then
-        echo  "$abc"
-        exit 0
+        if Z "$silent" ; then
+          :
+           echo  "$abc"
+           return 0
+        fi
       fi
     done
     
@@ -177,116 +223,133 @@ ISTOKEN() {
     
 }
 
-# MAIN 
-args=()
-
-#
-stdin_content=""
-# Check voor pipe input
-if IFS='' read -t 0.01 -r -n 1 eerste_karakter; then
-    # Er is daadwerkelijk data. Lees de rest, voeg de marker toe en knip 'm er weer af. (grab the newline)
-    rest=$(cat; echo "$stopper")
-    stdin_content="${eerste_karakter}${rest}"
-    # Verwijder marker + eventuele newline
-    stdin_content="${stdin_content%$stopper}"
-    stdin_content="${stdin_content%$'\n'}"
-    # we willen "" toch NIET vangen.
-    if [ -n "$stdin_content" ]; then
-      args+=("$stdin_content")
-    fi
- else
-   # pipe or file
-   # bacon (en anderen) openen een pipe intern. beiden (-p en -f ) reageren daarop. (f°ck bacon)
-   if [ -p /dev/stdin ] || [ -f /dev/stdin ] ; then
-     stdin_content=$(cat; echo "$stopper")
-     stdin_content="${stdin_content%$stopper}"
-     stdin_content="${stdin_content%$'\n'}"
-     # we willen "" toch NIET vangen.
-     if [ -n "$stdin_content" ]; then
-       args+=("$stdin_content")
-     fi
-   fi
-fi
-
-[ -n "$verbose" ] && echo
-endofoptions=""
-for arg in "$@"; do
-   
-    [ -n "$verbose" ] && echo "arg : $arg"
-    
-    case "$arg" in
-        
-        -h|--help)
-            
-            if [ -z "$endofoptions" ]; then
-              show_usage
-              exit 0
-            fi
-            args+=("$arg")
-            ;;
-        
-        -v|--version)
-            if [ -z "$endofoptions" ]; then
-              echo "$VERSION"
-              exit 0
-            fi
-            args+=("$arg")
-            ;;
-        
-        --verbose|--debug)
-        
-           if [ -n "$endofoptions" ]; then 
-             args+=("$arg") 
-           fi
-           
-           ;;
-        
-        --dryrun)
-            if [ -z "$endofoptions" ]; then
-              dryrun=1
-            else   
-              args+=("$arg")
-            fi
-            ;;
-            
-        --)
-            if [ -z "$endofoptions" ]; then
-              shift
-              endofoptions="1" 
-              endofoptionstoggle="1"
-            else
-              args+=("$arg")
-            fi
-            ;;
-                
-    #    -*)
-    #        # what about a megative number ?
-    #        if [ -z "$endofoptions" ]; then
-    #          args+=("$arg")
-    #        else
-    #          echo "$MYBASENAME: Unknown option $arg" >&2
-    #          exit 123
-    #        fi
-    #        ;;
-          
-        *) 
-            args+=("$arg")
-            ;;
-    esac
-    
-done
-
-# Valideer aantal argumenten
-if [ "${#args[@]}" -lt 2 ]; then
-    echo "$MYBASENAME: Need at least string and token" >&2
+# --- Stap 1: laat getopt de argumenten normaliseren ---
+PARSED=$(getopt -o hvifs: -l silent,help,version,stdin,verbose,file: -n "$SCRIPTNAME" -- "$@")
+retval="$?"
+if ! OK "$retval" ; then
+    # getopt heeft de foutmelding al op stderr gezet
+    echo "Try '$SCRIPTNAME --help' for more information." >&2
     exit 123
 fi
 
-if [ "${#args[@]}" -gt 4 ]; then
-    echo "$MYBASENAME: Too many arguments" >&2
-    exit 1
+# --- Stap 2: zet de genormaliseerde argumenten terug in $1, $2, ... ---
+eval set -- "$PARSED"
+
+# --- Stap 3: verwerk opties ---
+while true; do
+    case "$1" in
+        -h|--help)
+            HELP
+            exit 0
+            ;;
+        -v|--version)
+            echo "$SCRIPTNAME $VERSION"
+            exit 0
+            ;;
+        --verbose)
+          verbose="1"
+          shift
+            ;;
+
+        -s|--silent)
+             silent="1"
+             shift
+             ;;
+
+        -i|--stdin)
+            stdin="1"
+            shift
+            ;;
+
+        -f|--file)
+            filename="$2"
+            ! FILEEXISTS "$filename"  && {
+                echo "$SCRIPTNAME: $filename does not exist." >&2
+                exit 123
+              }
+           [ ! -r "$filename" ] && {
+                echo "$SCRIPTNAME: cannot read file: $filename" >&2
+                exit 123
+              }
+            shift 2
+            ;;
+
+        --)
+            shift
+            break
+            ;;
+        *)
+            echo "$SCRIPTNAME: internal error while parsing arguments" >&2
+            exit 123
+            ;;
+    esac
+done
+
+if ! ISEMPTY "$stdin" && ! ISEMPTY "$filename" ; then
+    echo "$SCRIPTNAME: cannot use both -i/--stdin and -f/--file" >&2
+    echo "Try '$SCRIPTNAME --help' for more information." >&2
+    exit 123
 fi
 
+source=""
+havesource=""
+if ! ISEMPTY "$stdin" ; then
+  # Capture via de stopper-truc: trailing newline blijft behouden (DATA).
+  stopper=$'\x01__END__\x01'
+  source=$(cat; printf '%s' "$stopper")
+  source=${source%"$stopper"}
+  havesource=1
+else
+  if ! ISEMPTY "$filename" ; then
+     stopper=$'\x01__END__\x01'
+     source=$(cat -- "$filename"; printf '%s' "$stopper")
+     source=${source%"$stopper"}
+     havesource=1
+  fi
+fi
+
+if ISEMPTY "$havesource" ; then
+    if [ "$#" -lt "2" ]; then
+        echo "Too few arguments." >&2
+        echo "Try '$SCRIPTNAME --help' for more information." >&2
+        exit 123
+    fi
+    if [ "$#" -gt "4" ]; then
+        echo "Too many arguments." >&2
+        echo "Try '$SCRIPTNAME --help' for more information." >&2
+        exit 123
+    fi
+    source="$1"
+    shift
+else
+    if [ "$#" -lt "1" ]; then
+        echo "Too few arguments." >&2
+        echo "Try '$SCRIPTNAME --help' for more information." >&2
+        exit 123
+    fi
+    if [ "$#" -gt "3" ]; then
+        echo "Too many arguments." >&2
+        echo "Try '$SCRIPTNAME --help' for more information." >&2
+        exit 123
+    fi
+fi
+
+token="$1"
+delimiter="$2"
+startposition="$3"
+
+if ! ISEMPTY "$verbose" ; then
+  echo
+  echo "source : $source"
+  echo "token : $token"
+  echo "delimiter : $delimiter"
+  echo "startposition : $startposition"
+fi
+
+# EMPTY RULE-sein leeghalen vóór de aanroep (AMOUNT zet het altijd:
+# een getal is data, ook wanneer het 0 is)
+resulthasdata=""
+
 # Roep ISTOKEN aan
-ISTOKEN "${args[@]}"
+ISTOKEN "$source" "$token" "$delimiter" "$startposition"
 exit $?
